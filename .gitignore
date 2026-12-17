@@ -1,0 +1,9 @@
+target/
+.pnpm-store/
+Cargo.lock
+.DS_Store
+node_modules/
+dist/
+.mote/
+*.swp
+*.swo

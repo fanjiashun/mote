@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="44" height="44" viewBox="0 0 44 44" fill="none">
+  <!-- Monochrome macOS Menu Bar Template Icon (44x44 @2x, pure black alpha silhouette) -->
+  <!-- Derived from exact ±61.5° Mote Particle Stream geometry, optically tuned for 18pt-22pt clarity -->
+  <g fill="#000000">
+    <!-- Left short ascending capsule -->
+    <g transform="translate(8.15 25.35) rotate(-61.5)">
+      <rect x="-6.6" y="-2.55" width="13.2" height="5.1" rx="2.55" ry="2.55" />
+    </g>
+    <!-- Center long descending capsule -->
+    <g transform="translate(18.90 22.0) rotate(61.5)">
+      <rect x="-10.4" y="-2.55" width="20.8" height="5.1" rx="2.55" ry="2.55" />
+    </g>
+    <!-- Right long parallel descending capsule -->
+    <g transform="translate(30.65 22.0) rotate(61.5)">
+      <rect x="-10.4" y="-2.55" width="20.8" height="5.1" rx="2.55" ry="2.55" />
+    </g>
+    <!-- Upper-right Mote sphere -->
+    <circle cx="37.15" cy="15.8" r="3.2" />
+  </g>
+</svg>

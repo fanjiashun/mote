@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Mote 需要访问您的麦克风以在笔记卡片内录制语音和会议发言，并在本地离线转写为逐字稿。</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Mote 需要采集系统音频以录制在线会议（如腾讯会议、飞书、Zoom）中其他参会方的语音，并在本地离线生成双轨逐字稿。</string>
+</dict>
+</plist>

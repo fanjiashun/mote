@@ -1,0 +1,47 @@
+[workspace]
+members = [
+    "crates/mote-core",
+    "crates/mote-cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["jason"]
+
+[workspace.dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+dirs = "5.0"
+fastembed = { version = "7.8", default-features = false, features = ["ort-download-binaries-rustls-tls", "fancy-regex"] }
+hound = "3.5"
+jieba-rs = "0.7"
+libc = "0.2"
+notify = "6.1"
+ort = { version = "2.0.0-rc.15", default-features = false }
+rand = "0.8"
+regex = "1.11"
+rusqlite = { version = "0.32", features = ["bundled"] }
+rustfft = "6.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+sha2 = "0.10"
+tempfile = "3.14"
+thiserror = "2.0"
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
+toml = "0.8"
+ureq = { version = "2.10", features = ["json"] }
+walkdir = "2.5"
+
+[profile.release]
+opt-level = 3
+# macOS arm64 下启用 ThinLTO 会与 ort-sys (CoreML) 的 ___isPlatformVersionAtLeast 符号产生链接冲突，
+# 保留 codegen-units = 1（crate 内全量优化）与 strip = "symbols" 兼顾性能与体积。
+lto = false
+codegen-units = 1
+strip = "symbols"

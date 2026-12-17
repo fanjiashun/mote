@@ -1,0 +1,43 @@
+[package]
+name = "mote-desktop"
+version = "0.1.0"
+description = "Mote macOS minimalist local-first Markdown notes desktop shell"
+authors = ["jason"]
+edition = "2021"
+license = "MIT"
+
+[workspace]
+
+[lib]
+name = "mote_desktop_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+crossbeam-channel = "0.5"
+dirs = "5"
+mote-core = { path = "../../../crates/mote-core" }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["macos-private-api", "protocol-asset", "tray-icon", "image-png"] }
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-process = "2"
+tauri-plugin-updater = "2"
+ureq = { version = "2.10", features = ["json"] }
+
+[profile.release]
+opt-level = 3
+# macOS arm64 下启用 ThinLTO 会与 ort-sys (CoreML) 的 ___isPlatformVersionAtLeast 符号产生链接冲突，
+# 保留 codegen-units = 1（crate 内全量优化）与 strip = "symbols" 兼顾性能与体积。
+lto = false
+codegen-units = 1
+strip = "symbols"

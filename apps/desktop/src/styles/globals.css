@@ -1,0 +1,601 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light;
+
+  /* 极简纯白工作台色板（参考 Codex 客户端：纯白画布 + 极浅中性灰侧栏 + 细线描边 + 炭黑强调） */
+  --mote-paper: #ffffff;
+  --mote-card-fresh: #ffffff;
+  --mote-list: #f4f4f5;
+  --mote-sidebar: #f7f7f8;
+  --mote-surface: #ffffff;
+  --mote-surface-elevated: #ffffff;
+  --mote-hover: rgba(0, 0, 0, 0.045);
+  --mote-active: rgba(0, 0, 0, 0.075);
+  --mote-border: rgba(0, 0, 0, 0.08);
+  --mote-border-strong: rgba(0, 0, 0, 0.15);
+
+  --mote-text: #0d0d0d;
+  --mote-text-secondary: #5d5d5d;
+  --mote-text-muted: #8f8f8f;
+
+  /* Codex 风格克制炭黑强调色 */
+  --mote-accent: #18181b;
+  --mote-accent-hover: #27272a;
+  --mote-accent-soft: rgba(24, 24, 27, 0.08);
+  --mote-accent-glow: rgba(24, 24, 27, 0.14);
+
+  --mote-danger: #dc2626;
+  --mote-danger-soft: rgba(220, 38, 38, 0.09);
+  --mote-code-bg: rgba(0, 0, 0, 0.04);
+  /* 纸张氧化：极浅中性灰阶梯（保持纯白基调下的轻量时间层次） */
+  --mote-patina-1-bg: #fcfcfc;
+  --mote-patina-2-bg: #f9f9fa;
+  --mote-patina-3-bg: #f5f5f7;
+  --mote-card-shadow: 0 1px 2px rgba(0, 0, 0, 0.03), 0 0 0 1px rgba(0, 0, 0, 0.08);
+  --mote-card-shadow-hover: 0 4px 16px -6px rgba(0, 0, 0, 0.09), 0 0 0 1px rgba(0, 0, 0, 0.14);
+  --mote-card-shadow-focus: 0 6px 20px -8px rgba(0, 0, 0, 0.12), 0 0 0 1.5px rgba(24, 24, 27, 0.78);
+  --mote-shadow-float: 0 18px 48px -12px rgba(0, 0, 0, 0.14), 0 0 0 1px rgba(0, 0, 0, 0.09);
+  --mote-shadow-subtle: 0 6px 20px -6px rgba(0, 0, 0, 0.09), 0 0 0 1px rgba(0, 0, 0, 0.08);
+
+  /* 动效曲线 */
+  --mote-ease: cubic-bezier(0.22, 1, 0.36, 1);
+
+  /* 字体 */
+  --mote-font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", sans-serif;
+  --mote-font-mono: "SF Mono", ui-monospace, "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
+}
+
+.dark {
+  color-scheme: dark;
+
+  /* 深色柔和炭灰色板（#161618 画布底 + #1e1e21 纸卡） */
+  --mote-paper: #161618;
+  --mote-card-fresh: #1f1f22;
+  --mote-list: #1c1c1f;
+  --mote-sidebar: rgba(24, 24, 27, 0.86);
+  --mote-surface: #1b1b1e;
+  --mote-surface-elevated: #232327;
+  --mote-hover: rgba(255, 255, 255, 0.055);
+  --mote-active: rgba(127, 163, 199, 0.15);
+  --mote-border: rgba(255, 255, 255, 0.075);
+  --mote-border-strong: rgba(255, 255, 255, 0.14);
+
+  --mote-text: #eae8e4;
+  --mote-text-secondary: #9c9992;
+  --mote-text-muted: #6b6862;
+
+  --mote-accent: #7fa3c7;
+  --mote-accent-hover: #96b7d8;
+  --mote-accent-soft: rgba(127, 163, 199, 0.16);
+  --mote-accent-glow: rgba(127, 163, 199, 0.25);
+
+  --mote-danger: #d96b64;
+  --mote-danger-soft: rgba(217, 107, 100, 0.14);
+  --mote-code-bg: rgba(255, 255, 255, 0.06);
+  /* 纸张氧化：深色炭灰纸面的沉静退后阶梯 */
+  --mote-patina-1-bg: #1d1d20;
+  --mote-patina-2-bg: #1a191c;
+  --mote-patina-3-bg: #171618;
+  --mote-card-shadow: 0 1px 2px rgba(0, 0, 0, 0.24), 0 0 0 1px rgba(255, 255, 255, 0.06);
+  --mote-card-shadow-hover: 0 6px 18px -6px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(255, 255, 255, 0.11);
+  --mote-card-shadow-focus: 0 8px 26px -8px rgba(0, 0, 0, 0.48), 0 0 0 1.5px var(--mote-accent);
+  --mote-shadow-float: 0 24px 64px -14px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.09);
+  --mote-shadow-subtle: 0 8px 24px -6px rgba(0, 0, 0, 0.44), 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  font-family: var(--mote-font-sans);
+  color: var(--mote-text);
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+body.mode-main {
+  background: var(--mote-paper);
+}
+
+body.mode-quick-capture {
+  background: transparent;
+}
+
+/* 极简隐藏滚动条，悬停轻现 */
+.mote-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+.mote-scroll:hover {
+  scrollbar-color: var(--mote-border-strong) transparent;
+}
+.mote-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.mote-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.mote-scroll::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 9999px;
+}
+.mote-scroll:hover::-webkit-scrollbar-thumb {
+  background: var(--mote-border-strong);
+}
+
+/* ========== 8 处 GPU 合成微动效 keyframes（仅 transform & opacity） ========== */
+
+/* 动效 2: 速记浮窗入场 / 保存上浮 / Esc 淡出 */
+@keyframes mote-qc-enter {
+  from {
+    opacity: 0;
+    transform: scale(0.96) translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+@keyframes mote-qc-save {
+  from {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.94) translateY(-14px);
+  }
+}
+@keyframes mote-qc-cancel {
+  from {
+    opacity: 1;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.985);
+  }
+}
+
+/* 动效 3: 新建卡片落位 */
+@keyframes mote-card-drop {
+  from {
+    opacity: 0;
+    transform: translateY(-8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* 动效 4: 删除卡片轻滑退场 */
+@keyframes mote-card-exit {
+  from {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(-16px);
+  }
+}
+
+/* 动效 5: 自动归类静默呼吸小圆点 + 主题交错点亮 + 锁扣轻弹 */
+@keyframes mote-breathe {
+  0%,
+  100% {
+    opacity: 0.32;
+    transform: scale(0.86);
+  }
+  50% {
+    opacity: 0.95;
+    transform: scale(1.12);
+  }
+}
+
+@keyframes mote-chip-stagger {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes mote-lock-pop {
+  0% {
+    transform: scale(1);
+  }
+  45% {
+    transform: scale(1.22);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+/* 动效 7: 编辑器图片浮现 & 待办勾选轻弹 & 悬浮格式条 */
+@keyframes mote-image-reveal {
+  from {
+    opacity: 0;
+    transform: scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes mote-checkbox-pop {
+  0% {
+    transform: scale(1);
+  }
+  45% {
+    transform: scale(1.22);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes mote-toolbar-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 4px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+/* 动效 8: ⌘K 命中行 600ms 极淡强调色扫光定位 */
+@keyframes mote-match-sweep {
+  0% {
+    opacity: 0;
+    transform: translateX(-8%);
+  }
+  20% {
+    opacity: 1;
+    transform: translateX(0%);
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(4%);
+  }
+}
+
+.anim-qc-enter {
+  animation: mote-qc-enter 160ms var(--mote-ease) forwards;
+}
+.anim-qc-save {
+  animation: mote-qc-save 180ms var(--mote-ease) forwards;
+}
+.anim-qc-cancel {
+  animation: mote-qc-cancel 130ms var(--mote-ease) forwards;
+}
+.anim-card-drop {
+  animation: mote-card-drop 165ms var(--mote-ease) forwards;
+}
+.anim-card-exit {
+  animation: mote-card-exit 150ms var(--mote-ease) forwards;
+}
+.anim-breathe {
+  animation: mote-breathe 1.6s ease-in-out infinite;
+}
+.anim-chip-stagger {
+  animation: mote-chip-stagger 150ms var(--mote-ease) both;
+}
+.anim-lock-pop {
+  animation: mote-lock-pop 140ms var(--mote-ease);
+}
+.anim-image-reveal {
+  animation: mote-image-reveal 180ms var(--mote-ease) both;
+}
+.anim-checkbox-pop {
+  animation: mote-checkbox-pop 150ms var(--mote-ease);
+}
+.anim-toolbar-in {
+  animation: mote-toolbar-in 120ms var(--mote-ease) forwards;
+}
+
+/* 命中行扫光伪元素（仅用 transform/opacity，不触发布局重排） */
+.mote-match-line {
+  position: relative;
+  border-radius: 6px;
+}
+.mote-match-line::before {
+  content: "";
+  position: absolute;
+  inset: -2px -8px;
+  border-radius: 6px;
+  background: linear-gradient(90deg, transparent, var(--mote-accent-glow) 22%, var(--mote-accent-soft) 78%, transparent);
+  pointer-events: none;
+  animation: mote-match-sweep 600ms var(--mote-ease) forwards;
+}
+
+/* CodeMirror 6 极简纸张风格定制 */
+.mote-cm-host .cm-editor {
+  background: transparent;
+  color: var(--mote-text);
+  font-family: var(--mote-font-sans);
+  font-size: 15px;
+  line-height: 1.75;
+  outline: none !important;
+}
+.mote-cm-host .cm-scroller {
+  overflow: visible;
+  font-family: var(--mote-font-sans);
+}
+.mote-cm-host .cm-content {
+  padding: 4px 0 88px 0;
+  caret-color: var(--mote-accent);
+}
+.mote-cm-host .cm-line {
+  padding: 0;
+}
+.mote-cm-host .cm-cursor,
+.mote-cm-host .cm-dropCursor {
+  border-left-color: var(--mote-accent);
+  border-left-width: 1.5px;
+}
+.mote-cm-host .cm-selectionBackground,
+.mote-cm-host .cm-editor.cm-focused .cm-selectionBackground {
+  background: var(--mote-accent-soft) !important;
+}
+.mote-cm-host .cm-placeholder {
+  color: var(--mote-text-muted);
+}
+
+/* CodeMirror Live Preview 元素样式 */
+.cm-mote-h1 {
+  font-size: 1.48em;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  line-height: 1.4;
+}
+.cm-mote-h2 {
+  font-size: 1.24em;
+  font-weight: 620;
+  letter-spacing: -0.015em;
+  line-height: 1.45;
+}
+.cm-mote-h3 {
+  font-size: 1.08em;
+  font-weight: 600;
+  line-height: 1.5;
+}
+.cm-mote-strong {
+  font-weight: 640;
+}
+.cm-mote-em {
+  font-style: italic;
+}
+.cm-mote-strike {
+  text-decoration: line-through;
+  color: var(--mote-text-muted);
+}
+.cm-mote-inline-code {
+  font-family: var(--mote-font-mono);
+  font-size: 0.87em;
+  background: var(--mote-code-bg);
+  padding: 1px 5px;
+  border-radius: 5px;
+}
+.cm-mote-codeblock-line {
+  font-family: var(--mote-font-mono);
+  font-size: 13px;
+  line-height: 1.65;
+  background: var(--mote-code-bg);
+  padding: 0 12px !important;
+}
+.cm-mote-codeblock-first {
+  border-top-left-radius: 8px;
+  border-top-right-radius: 8px;
+  padding-top: 8px !important;
+}
+.cm-mote-codeblock-last {
+  border-bottom-left-radius: 8px;
+  border-bottom-right-radius: 8px;
+  padding-bottom: 8px !important;
+}
+.cm-mote-blockquote {
+  border-left: 2px solid var(--mote-accent);
+  padding-left: 12px !important;
+  color: var(--mote-text-secondary);
+}
+.cm-mote-link {
+  color: var(--mote-accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: var(--mote-accent-soft);
+}
+.cm-mote-tag {
+  color: var(--mote-accent);
+  background: var(--mote-accent-soft);
+  border-radius: 9999px;
+  padding: 0 6px;
+  font-size: 0.9em;
+}
+.cm-mote-task-done {
+  text-decoration: line-through;
+  color: var(--mote-text-muted);
+  transition: color 150ms var(--mote-ease);
+}
+.cm-mote-syntax-dim {
+  color: var(--mote-text-muted);
+  opacity: 0.5;
+}
+
+.mote-task-checkbox {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  margin-right: 7px;
+  border-radius: 4px;
+  border: 1.5px solid var(--mote-border-strong);
+  vertical-align: -2px;
+  cursor: pointer;
+  background: transparent;
+  color: #fff;
+  transition: transform 140ms var(--mote-ease), opacity 140ms var(--mote-ease),
+    background-color 140ms var(--mote-ease), border-color 140ms var(--mote-ease);
+}
+.mote-task-checkbox[data-checked="true"] {
+  background: var(--mote-accent);
+  border-color: var(--mote-accent);
+}
+.mote-task-checkbox:active {
+  transform: scale(0.9);
+}
+
+.mote-inline-image-wrap {
+  display: block;
+  margin: 10px 0 12px;
+}
+.mote-inline-image {
+  display: block;
+  max-width: 100%;
+  max-height: 360px;
+  border-radius: 10px;
+  border: 1px solid var(--mote-border);
+  object-fit: contain;
+  background: var(--mote-code-bg);
+}
+
+/* ========== 瀑布流纸卡：纸张氧化 / 聚光 / 性能隔离 / 定位脉冲 ========== */
+.mote-waterfall-card {
+  contain: layout style;
+  border-radius: 14px;
+  transition: background-color 160ms var(--mote-ease), box-shadow 160ms var(--mote-ease),
+    opacity 160ms var(--mote-ease);
+}
+
+.mote-card-patina-0 {
+  background: var(--mote-card-fresh);
+  box-shadow: var(--mote-card-shadow);
+}
+.mote-card-patina-0:hover {
+  box-shadow: var(--mote-card-shadow-hover);
+}
+
+.mote-card-patina-1 {
+  background: var(--mote-patina-1-bg);
+  box-shadow: 0 0 0 1px var(--mote-border);
+}
+.mote-card-patina-1 .mote-card-body {
+  opacity: 0.97;
+}
+
+.mote-card-patina-2 {
+  background: var(--mote-patina-2-bg);
+  box-shadow: 0 0 0 1px var(--mote-border);
+}
+.mote-card-patina-2 .mote-card-body {
+  opacity: 0.93;
+}
+
+.mote-card-patina-3 {
+  background: var(--mote-patina-3-bg);
+  box-shadow: 0 0 0 1px var(--mote-border);
+}
+.mote-card-patina-3 .mote-card-body {
+  opacity: 0.88;
+}
+
+.mote-card-patina-1:hover,
+.mote-card-patina-2:hover,
+.mote-card-patina-3:hover {
+  background: var(--mote-card-fresh);
+  box-shadow: var(--mote-card-shadow-hover);
+}
+.mote-card-patina-1:hover .mote-card-body,
+.mote-card-patina-2:hover .mote-card-body,
+.mote-card-patina-3:hover .mote-card-body,
+.mote-card-editing .mote-card-body {
+  opacity: 1;
+}
+
+.mote-card-editing {
+  contain: none;
+  background: var(--mote-card-fresh) !important;
+  box-shadow: var(--mote-card-shadow-focus) !important;
+}
+
+@keyframes mote-zen-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.anim-zen-enter {
+  animation: mote-zen-enter 150ms var(--mote-ease) both;
+  will-change: opacity, transform;
+}
+
+@keyframes mote-card-pulse {
+  0%,
+  35% {
+    box-shadow: 0 0 0 2px var(--mote-accent);
+  }
+  100% {
+    box-shadow: var(--mote-card-shadow);
+  }
+}
+.mote-card-pulse {
+  animation: mote-card-pulse 1.3s var(--mote-ease);
+}
+
+.mote-card-fade-mask-0 {
+  background: linear-gradient(to bottom, transparent 0%, var(--mote-card-fresh) 88%);
+}
+.mote-card-fade-mask-1 {
+  background: linear-gradient(to bottom, transparent 0%, var(--mote-patina-1-bg) 88%);
+}
+.mote-card-fade-mask-2 {
+  background: linear-gradient(to bottom, transparent 0%, var(--mote-patina-2-bg) 88%);
+}
+.mote-card-fade-mask-3 {
+  background: linear-gradient(to bottom, transparent 0%, var(--mote-patina-3-bg) 88%);
+}
+.mote-waterfall-card:hover .mote-card-fade-mask-1,
+.mote-waterfall-card:hover .mote-card-fade-mask-2,
+.mote-waterfall-card:hover .mote-card-fade-mask-3 {
+  background: linear-gradient(to bottom, transparent 0%, var(--mote-card-fresh) 88%);
+}
+
+/* 隐藏横向 Tab 滚动条 */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* 严格适配 prefers-reduced-motion */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
