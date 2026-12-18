@@ -13,11 +13,11 @@ use crate::ecosystem;
 use crate::state::AppState;
 use crate::tray;
 
-pub const GITHUB_REPO: &str = "fanjiashun/mote";
-pub const GITHUB_REPO_URL: &str = "https://github.com/fanjiashun/mote";
-pub const GITHUB_RELEASES_URL: &str = "https://github.com/fanjiashun/mote/releases";
+pub const GITHUB_REPO: &str = "yinfeng-f/mote";
+pub const GITHUB_REPO_URL: &str = "https://github.com/yinfeng-f/mote";
+pub const GITHUB_RELEASES_URL: &str = "https://github.com/yinfeng-f/mote/releases";
 const GITHUB_LATEST_RELEASE_API: &str =
-    "https://api.github.com/repos/fanjiashun/mote/releases/latest";
+    "https://api.github.com/repos/yinfeng-f/mote/releases/latest";
 
 pub const UPDATE_STATE_EVENT: &str = "update-state-changed";
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(80);
@@ -746,12 +746,12 @@ mod tests {
         let assets = vec![
             GithubReleaseAsset {
                 name: "Mote_0.2.0_x64.dmg".into(),
-                browser_download_url: "https://github.com/fanjiashun/mote/releases/download/v0.2.0/Mote_0.2.0_x64.dmg".into(),
+                browser_download_url: "https://github.com/yinfeng-f/mote/releases/download/v0.2.0/Mote_0.2.0_x64.dmg".into(),
                 size: Some(12_000_000),
             },
             GithubReleaseAsset {
                 name: "Mote_0.2.0_aarch64.dmg".into(),
-                browser_download_url: "https://github.com/fanjiashun/mote/releases/download/v0.2.0/Mote_0.2.0_aarch64.dmg".into(),
+                browser_download_url: "https://github.com/yinfeng-f/mote/releases/download/v0.2.0/Mote_0.2.0_aarch64.dmg".into(),
                 size: Some(11_000_000),
             },
         ];
@@ -766,13 +766,13 @@ mod tests {
     #[test]
     fn validate_external_release_url_restricts_to_mote_github_only() {
         assert!(validate_external_release_url(
-            "https://github.com/fanjiashun/mote/releases/tag/v0.2.0"
+            "https://github.com/yinfeng-f/mote/releases/tag/v0.2.0"
         )
         .is_ok());
-        assert!(validate_external_release_url("https://github.com/fanjiashun/mote").is_ok());
+        assert!(validate_external_release_url("https://github.com/yinfeng-f/mote").is_ok());
         assert!(validate_external_release_url("").is_ok());
 
-        assert!(validate_external_release_url("http://github.com/fanjiashun/mote").is_err());
+        assert!(validate_external_release_url("http://github.com/yinfeng-f/mote").is_err());
         assert!(validate_external_release_url("https://github.com/other/repo").is_err());
         assert!(validate_external_release_url("https://evil.example.com/mote").is_err());
         assert!(validate_external_release_url("file:///etc/passwd").is_err());

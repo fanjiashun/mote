@@ -19,7 +19,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 const desktopDir = path.join(rootDir, "apps/desktop");
 const tauriDir = path.join(desktopDir, "src-tauri");
-const REPO = "fanjiashun/mote";
+const REPO = "yinfeng-f/mote";
 
 const args = process.argv.slice(2);
 const shouldPublish = args.includes("--publish");

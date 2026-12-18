@@ -27,8 +27,8 @@ description: >-
 ## 2. 签名密钥与更新端点约定
 
 - **公开仓库与更新源**：
-  - 仓库：`https://github.com/fanjiashun/mote`（必须保持 Public，客户端免鉴权访问）
-  - 更新清单：`https://github.com/fanjiashun/mote/releases/latest/download/latest.json`
+  - 仓库：`https://github.com/yinfeng-f/mote`（必须保持 Public，客户端免鉴权访问）
+  - 更新清单：`https://github.com/yinfeng-f/mote/releases/latest/download/latest.json`
 - **Minisign 免费更新签名**：
   - 本机私钥：`~/.tauri/mote.key`（权限 `600`，无密码保护，**绝不提交进 Git**）
   - 公钥：已写入 `apps/desktop/src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`
@@ -91,10 +91,10 @@ git push origin main --tags
 
 ## 5. 发布收口与验证
 
-1. 打开 `https://github.com/fanjiashun/mote/releases`，确认目标草稿的 4 个附件齐全且 Release Notes 准确，点击 **Publish release**。
+1. 打开 `https://github.com/yinfeng-f/mote/releases`，确认目标草稿的 4 个附件齐全且 Release Notes 准确，点击 **Publish release**。
 2. 确认公开端点已生效：
    ```bash
-   curl -fsSL https://github.com/fanjiashun/mote/releases/latest/download/latest.json
+   curl -fsSL https://github.com/yinfeng-f/mote/releases/latest/download/latest.json
    ```
    核对返回的 `version`、`url` 与 `signature` 均与新版本一致。
 3. 在旧版本 Mote 中验证：右上角更新图标与「设置 → 关于与更新」正确检测到新版本，且录音状态下重启安装会被安全拦截。

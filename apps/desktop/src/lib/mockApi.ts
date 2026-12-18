@@ -2505,8 +2505,8 @@ export const mockApi = {
       platform_label: "macOS (Browser Preview)",
       is_dev: true,
       in_app_update_ready: false,
-      repository_url: "https://github.com/fanjiashun/mote",
-      releases_url: "https://github.com/fanjiashun/mote/releases",
+      repository_url: "https://github.com/yinfeng-f/mote",
+      releases_url: "https://github.com/yinfeng-f/mote/releases",
       cli_version: MOCK_APP_VERSION,
     };
   },
@@ -2548,7 +2548,7 @@ export const mockApi = {
   },
 
   async openReleasePage(url?: string | null): Promise<void> {
-    const target = url?.trim() || "https://github.com/fanjiashun/mote/releases";
+    const target = url?.trim() || "https://github.com/yinfeng-f/mote/releases";
     if (typeof window !== "undefined") {
       window.open(target, "_blank", "noopener,noreferrer");
     }

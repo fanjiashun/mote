@@ -2,8 +2,8 @@
 
 一款给 macOS 做的本地极简 Markdown 笔记与会议录音工具。打开就写，写完就走，找的时候搜出来。
 
-[![Release](https://img.shields.io/github/v/release/fanjiashun/mote?label=Download&color=111827)](https://github.com/fanjiashun/mote/releases/latest)
-[![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon-000000?logo=apple)](https://github.com/fanjiashun/mote/releases/latest)
+[![Release](https://img.shields.io/github/v/release/yinfeng-f/mote?label=Download&color=111827)](https://github.com/yinfeng-f/mote/releases/latest)
+[![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon-000000?logo=apple)](https://github.com/yinfeng-f/mote/releases/latest)
 
 ![Mote 主界面瀑布流](docs/images/stream.png)
 
@@ -44,7 +44,7 @@ Mote 就是为这后一半场景做的。
 
 ## 安装（macOS）
 
-直接去 [Releases](https://github.com/fanjiashun/mote/releases/latest) 下载 `Mote_<version>_aarch64.dmg` 拖进「应用程序」。
+直接去 [Releases](https://github.com/yinfeng-f/mote/releases/latest) 下载 `Mote_<version>_aarch64.dmg` 拖进「应用程序」。
 
 > 独立构建暂未走 Apple 公证，首次打开若提示无法验证开发者，在「系统设置 → 隐私与安全性」点「仍要打开」，或终端执行一次 `xattr -cr /Applications/Mote.app`。放行后，后续版本可在应用内「设置 → 关于与更新」直接升级。
 
