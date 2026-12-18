@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowLeft, Check, PanelLeftOpen } from "lucide-react";
+import { ArrowLeft, Check, PanelLeft } from "lucide-react";
 import { hasUnignoredUpdate, useMoteStore } from "@/store/useMoteStore";
 import { moteApi } from "@/lib/moteApi";
 import { isImeComposing } from "@/lib/ime";
@@ -60,23 +60,39 @@ export function SettingsView({
     contentScrollRef.current?.scrollTo({ top: 0 });
   }, [tab]);
 
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const refreshModelStatus = useCallback(async () => {
     try {
       const snap = await moteApi.getModelStatus();
-      setModelSnapshot(snap);
+      if (mountedRef.current) setModelSnapshot(snap);
     } catch {
-      setModelSnapshot(null);
+      if (mountedRef.current) setModelSnapshot(null);
     }
   }, []);
 
   useEffect(() => {
+    let active = true;
     void moteApi
       .getEcosystemStatus()
-      .then(setEco)
-      .catch(() => setEco(null));
+      .then((res) => {
+        if (active) setEco(res);
+      })
+      .catch(() => {
+        if (active) setEco(null);
+      });
     void refreshModelStatus();
     void refreshAsrPresetsSnapshot();
     void refreshTemplates();
+    return () => {
+      active = false;
+    };
   }, [refreshModelStatus, refreshAsrPresetsSnapshot, refreshTemplates]);
 
   useEffect(() => {
@@ -166,9 +182,10 @@ export function SettingsView({
               type="button"
               onClick={() => setSidebarOpen(true)}
               title={t("sidebar.expand")}
+              aria-label={t("sidebar.expand")}
               className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--mote-text-secondary)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
             >
-              <PanelLeftOpen className="h-4 w-4" strokeWidth={1.7} />
+              <PanelLeft className="h-4 w-4" strokeWidth={1.7} />
             </button>
           )}
 

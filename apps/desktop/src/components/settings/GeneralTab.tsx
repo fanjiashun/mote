@@ -24,6 +24,8 @@ export function GeneralTab({ config, commitPatch }: GeneralTabProps) {
   const [quickSearch, setQuickSearch] = useState(
     config.quick_search_shortcut ?? "",
   );
+  const effectiveStreamLimit = Math.min(20, Math.max(1, config.sidebar_stream_limit ?? 8));
+  const [streamLimitDraft, setStreamLimitDraft] = useState(String(effectiveStreamLimit));
   const [shortcutsExpanded, setShortcutsExpanded] = useState(false);
 
   useEffect(() => {
@@ -33,6 +35,21 @@ export function GeneralTab({ config, commitPatch }: GeneralTabProps) {
   useEffect(() => {
     setQuickSearch(config.quick_search_shortcut ?? "");
   }, [config.quick_search_shortcut]);
+
+  useEffect(() => {
+    setStreamLimitDraft(String(effectiveStreamLimit));
+  }, [effectiveStreamLimit]);
+
+  const commitStreamLimit = async (rawValue: number | string) => {
+    const num = typeof rawValue === "number" ? rawValue : Number(rawValue);
+    const parsed = Math.min(20, Math.max(1, Math.round(Number.isFinite(num) && num > 0 ? num : 8)));
+    setStreamLimitDraft(String(parsed));
+    if (parsed === effectiveStreamLimit) return;
+    const ok = await commitPatch({ sidebar_stream_limit: parsed });
+    if (!ok) {
+      setStreamLimitDraft(String(effectiveStreamLimit));
+    }
+  };
 
   const commitQuickCapture = async () => {
     const next = quickCapture.trim() || "Alt+Space";
@@ -123,6 +140,59 @@ export function GeneralTab({ config, commitPatch }: GeneralTabProps) {
                   </button>
                 );
               })}
+            </div>
+          </SettingRow>
+
+          <SettingRow
+            label={t("settings.general.sidebarStreamsLabel")}
+            hint={t("settings.general.sidebarStreamsHint")}
+            stackOnSmall
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex rounded-lg bg-[var(--mote-hover)]/80 p-0.5">
+                {[5, 8, 12].map((preset) => {
+                  const active = effectiveStreamLimit === preset;
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => void commitStreamLimit(preset)}
+                      className={`min-w-[36px] rounded-md px-2.5 py-1 text-[12px] tabular-nums transition-colors ${
+                        active
+                          ? "bg-[var(--mote-surface-elevated)] font-medium text-[var(--mote-text)] shadow-xs"
+                          : "text-[var(--mote-text-secondary)] hover:text-[var(--mote-text)]"
+                      }`}
+                    >
+                      {preset}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="relative w-[88px]">
+                <input
+                  type="number"
+                  min={1}
+                  max={20}
+                  aria-label={t("settings.general.sidebarStreamsCustom")}
+                  placeholder={t("settings.general.sidebarStreamsCustom")}
+                  value={streamLimitDraft}
+                  onChange={(e) => setStreamLimitDraft(e.target.value)}
+                  onBlur={() => void commitStreamLimit(streamLimitDraft)}
+                  onKeyDown={(e) => {
+                    if (isImeComposing(e)) return;
+                    if (e.key === "Enter") {
+                      e.currentTarget.blur();
+                    } else if (e.key === "Escape") {
+                      setStreamLimitDraft(String(effectiveStreamLimit));
+                      e.currentTarget.blur();
+                    }
+                  }}
+                  className="w-full rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] py-1 pl-2.5 pr-7 text-right text-[12px] tabular-nums text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
+                />
+                <span className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-[11px] text-[var(--mote-text-muted)]">
+                  {t("settings.general.sidebarStreamsUnit")}
+                </span>
+              </div>
             </div>
           </SettingRow>
         </SettingListCard>

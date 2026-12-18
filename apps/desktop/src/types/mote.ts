@@ -1,4 +1,5 @@
 export type TitleSource = "user" | "auto";
+export type NoteKind = "note" | "meeting" | "todo" | "idea" | "reference";
 export type ThemePreference = "system" | "light" | "dark";
 export type SearchMode = "keyword" | "semantic" | "hybrid";
 export type MatchKind = "keyword" | "semantic" | "hybrid";
@@ -44,6 +45,7 @@ export interface NoteMeta {
   version: number;
   topics: string[];
   topics_locked: boolean;
+  topic_sources?: Record<string, TopicSource>;
   tags: string[];
   summary: string;
   has_image: boolean;
@@ -51,6 +53,7 @@ export interface NoteMeta {
   has_todo: boolean;
   has_link: boolean;
   has_audio?: boolean;
+  note_kind?: NoteKind;
   recordings?: RecordingMeta[];
 }
 
@@ -77,7 +80,30 @@ export interface NoteSummary {
   has_todo: boolean;
   has_link: boolean;
   has_audio?: boolean;
+  note_kind?: NoteKind;
   recording_count?: number;
+}
+
+export type TopicSource = "manual" | "imported" | "ai";
+
+export type KeywordRuleMode = "include" | "exclude";
+
+export interface TopicKeywordRule {
+  id: string;
+  keyword: string;
+  topic: string;
+  mode: KeywordRuleMode;
+}
+
+export interface ClassificationRules {
+  stream_descriptions: Record<string, string>;
+  keyword_rules: TopicKeywordRule[];
+}
+
+export interface MarkStreamSourceResult {
+  topic: string;
+  source: TopicSource;
+  updated_notes: number;
 }
 
 export interface TopicInfo {
@@ -85,6 +111,7 @@ export interface TopicInfo {
   note_count: number;
   last_updated?: string | null;
   active: boolean;
+  has_manual_or_imported?: boolean;
 }
 
 export interface TaxonomyOverview {
@@ -102,6 +129,7 @@ export interface SearchHit {
   match_line?: number | null;
   score: number;
   match_kind: MatchKind;
+  soft_matched?: boolean;
 }
 
 export interface AskCitation {
@@ -111,10 +139,23 @@ export interface AskCitation {
   snippet: string;
 }
 
+export interface ParsedNaturalQuery {
+  raw_query: string;
+  semantic_query: string;
+  topic?: string | null;
+  topics?: string[];
+  note_kind_hint?: string | null;
+  has_todo?: boolean | null;
+  since?: string | null;
+  until?: string | null;
+  time_label?: string | null;
+}
+
 export interface AskNotesResponse {
   answer: string;
   used_llm: boolean;
   citations: AskCitation[];
+  parsed_query?: ParsedNaturalQuery | null;
 }
 
 export interface RelatedNote {
@@ -129,23 +170,81 @@ export interface RelatedNotesResult {
   has_more: boolean;
 }
 
-export interface ReclusterMapping {
-  from: string[];
-  to: string;
+export type AuditChangeKind =
+  | "fix_misplaced"
+  | "remove_noise_tag"
+  | "assign_uncategorized"
+  | "merge_stream";
+
+export interface StreamMergeProposal {
+  from_topics: string[];
+  target_topic: string;
+  affected_count: number;
+  reason: string;
+  default_selected?: boolean;
+  proposal_kind?: string;
 }
 
-export interface ReclusterReport {
-  scanned_notes: number;
-  updated_notes: number;
-  skipped_locked_notes: number;
-  merged_aliases: number;
+export interface NoteClassificationChange {
+  note_id: string;
+  title: string;
+  snippet: string;
+  old_topics: string[];
+  new_topics: string[];
+  change_kind: AuditChangeKind;
+  reason: string;
+  confidence: number;
+  default_selected?: boolean;
+  is_new_stream?: boolean;
+  new_stream_names?: string[];
+  touches_imported?: boolean;
 }
 
-export interface ReclusterProgress {
+export interface ClassificationAuditSummary {
+  total_notes: number;
+  locked_count: number;
+  kept_count: number;
+  fix_misplaced_count: number;
+  remove_noise_count: number;
+  assign_uncategorized_count: number;
+  merge_streams_count: number;
+  used_llm: boolean;
+  model_engine: string;
+}
+
+export interface ClassificationAuditReport {
+  audit_id: string;
+  generated_at: string;
+  summary: ClassificationAuditSummary;
+  stream_merges: StreamMergeProposal[];
+  changes: NoteClassificationChange[];
+}
+
+export interface ClassificationAuditProgress {
   stage: string;
-  scanned: number;
-  updated: number;
+  processed: number;
   total: number;
+  message: string;
+}
+
+export interface ApplyAuditNoteChange {
+  note_id: string;
+  old_topics: string[];
+  new_topics: string[];
+}
+
+export interface ApplyAuditResult {
+  audit_id: string;
+  updated_notes: number;
+  merged_streams: number;
+  skipped_changed_notes: number;
+  can_undo: boolean;
+}
+
+export interface UndoAuditResult {
+  audit_id: string;
+  restored_notes: number;
+  skipped_modified_notes: number;
 }
 
 export interface VaultChangedEvent {
@@ -176,6 +275,12 @@ export interface GlobalConfig {
   quick_capture_shortcut?: string;
   quick_search_shortcut?: string | null;
   auto_organize_enabled?: boolean;
+  audit_allow_modify_manual?: boolean;
+  audit_treat_imported_as_manual?: boolean;
+  auto_create_stream_enabled?: boolean;
+  audit_split_mixed_streams?: boolean;
+  short_note_fallback_mode?: "quick_notes" | "uncategorized" | (string & {});
+  custom_classification_prompt?: string;
   llm_base_url?: string | null;
   llm_api_key?: string | null;
   llm_model?: string | null;
@@ -183,6 +288,7 @@ export interface GlobalConfig {
   embedding_api_key?: string | null;
   embedding_api_model?: string | null;
   pinned_streams?: string[];
+  sidebar_stream_limit?: number;
   asr_preset?: AsrPreset;
   asr_language?: string;
   asr_api_base_url?: string | null;
@@ -225,12 +331,15 @@ export interface InstallSkillResult {
 export interface SearchNotesParams {
   query: string;
   topic?: string | null;
+  topics?: string[] | null;
+  softTopics?: boolean | null;
   tag?: string | null;
   uncategorizedOnly?: boolean | null;
   hasImage?: boolean | null;
   hasCode?: boolean | null;
   hasTodo?: boolean | null;
   hasLink?: boolean | null;
+  noteKind?: NoteKind | null;
   since?: string | null;
   until?: string | null;
   days?: number | null;
@@ -294,8 +403,40 @@ export interface ModelDownloadProgress {
 
 export type SidebarView =
   | { kind: "all" }
+  | { kind: "explorer" }
   | { kind: "topic"; topic: string }
   | { kind: "trash" };
+
+export function normalizeTopicList(raw: Iterable<string | null | undefined>): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const cleaned = (item ?? "").trim();
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    out.push(cleaned);
+  }
+  return out;
+}
+
+export function getViewTopics(view: SidebarView): string[] {
+  if (view.kind !== "topic") return [];
+  const cleaned = view.topic.trim();
+  return cleaned ? [cleaned] : [];
+}
+
+export function makeTopicView(topics: string[]): SidebarView {
+  const cleaned = normalizeTopicList(topics);
+  if (cleaned.length === 0) return { kind: "all" };
+  return { kind: "topic", topic: cleaned[0] };
+}
+
+export function getParsedQueryTopics(
+  parsed?: Pick<ParsedNaturalQuery, "topic" | "topics"> | null,
+): string[] {
+  if (!parsed) return [];
+  return normalizeTopicList([...(parsed.topics ?? []), parsed.topic]).slice(0, 1);
+}
 
 export interface StreamCard {
   note: NoteSummary;
@@ -308,12 +449,14 @@ export interface StreamCard {
 
 export interface StreamQueryParams {
   topic?: string | null;
+  topics?: string[] | null;
   tag?: string | null;
   query?: string | null;
   hasImage?: boolean | null;
   hasCode?: boolean | null;
   hasTodo?: boolean | null;
   hasLink?: boolean | null;
+  noteKind?: NoteKind | null;
   uncategorizedOnly?: boolean;
   inTrash?: boolean;
   beforeCreatedAt?: string | null;
@@ -348,6 +491,7 @@ export interface StreamLens {
   hasCode: boolean;
   hasLink: boolean;
   uncategorizedOnly: boolean;
+  noteKind: NoteKind | null;
 }
 
 export type StreamDensity = "comfortable" | "compact";

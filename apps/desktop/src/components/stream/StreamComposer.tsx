@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { Maximize2, CornerDownLeft, Mic, CheckSquare, Trash2 } from "lucide-react";
+import { Maximize2, CornerDownLeft, Mic, CheckSquare, Trash2, Sparkles } from "lucide-react";
 import { useMoteStore } from "@/store/useMoteStore";
 import { useI18n } from "@/i18n";
 import { isImeComposing } from "@/lib/ime";
+import { moteApi } from "@/lib/moteApi";
+import { getViewTopics, type SearchHit } from "@/types/mote";
 
 export function StreamComposer() {
   const { t } = useI18n();
@@ -23,6 +25,7 @@ export function StreamComposer() {
   const hasActiveRecording = useMoteStore((s) => Boolean(s.activeRecording));
   const createNewNote = useMoteStore((s) => s.createNewNote);
   const openFocusDraft = useMoteStore((s) => s.openFocusDraft);
+  const openFocusModal = useMoteStore((s) => s.openFocusModal);
   const createAndStartRecording = useMoteStore((s) => s.createAndStartRecording);
   const enterTrashSelectMode = useMoteStore((s) => s.enterTrashSelectMode);
   const exitTrashSelectMode = useMoteStore((s) => s.exitTrashSelectMode);
@@ -30,11 +33,16 @@ export function StreamComposer() {
   const emptyTrashAll = useMoteStore((s) => s.emptyTrashAll);
 
   const [draft, setDraft] = useState("");
+  const [committedDraft, setCommittedDraft] = useState("");
   const [focused, setFocused] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [confirmEmptyTrash, setConfirmEmptyTrash] = useState(false);
   const [emptyingTrash, setEmptyingTrash] = useState(false);
+  const [relatedSuggestions, setRelatedSuggestions] = useState<SearchHit[]>([]);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const composingRef = useRef(false);
+  const suggestSeqRef = useRef(0);
+  const suggestTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     if (view.kind !== "trash" || !hasTrashCards) {
@@ -54,6 +62,42 @@ export function StreamComposer() {
     el.style.height = "auto";
     el.style.height = `${Math.min(260, Math.max(46, el.scrollHeight))}px`;
   }, [draft]);
+
+  // P3 写作中主动推送：停顿 600ms 静默召回 1~3 条高度相关的旧卡片，严格遵守 IME 与竞态守卫
+  useEffect(() => {
+    if (suggestTimerRef.current) {
+      clearTimeout(suggestTimerRef.current);
+      suggestTimerRef.current = null;
+    }
+    const q = committedDraft.trim();
+    if (view.kind === "trash" || !focused || q.length < 8) {
+      suggestSeqRef.current += 1;
+      if (q.length < 8 || view.kind === "trash") {
+        setRelatedSuggestions([]);
+      }
+      return;
+    }
+
+    const seq = ++suggestSeqRef.current;
+    suggestTimerRef.current = setTimeout(() => {
+      void moteApi
+        .searchNotes({ query: q, limit: 3, mode: "hybrid" })
+        .then((hits) => {
+          if (seq !== suggestSeqRef.current) return;
+          setRelatedSuggestions(hits.slice(0, 3));
+        })
+        .catch(() => {
+          // 写作中联想偶发失败静默忽略，绝不打断输入
+        });
+    }, 600);
+
+    return () => {
+      if (suggestTimerRef.current) {
+        clearTimeout(suggestTimerRef.current);
+        suggestTimerRef.current = null;
+      }
+    };
+  }, [committedDraft, focused, view.kind]);
 
   if (view.kind === "trash") {
     const hasCards = hasTrashCards;
@@ -137,11 +181,18 @@ export function StreamComposer() {
     );
   }
 
+  const clearDraftState = () => {
+    setDraft("");
+    setCommittedDraft("");
+    suggestSeqRef.current += 1;
+    setRelatedSuggestions([]);
+  };
+
   const handleSubmit = async (openFocus = false) => {
     const text = draft.trim();
     if (!text) {
       if (openFocus) {
-        setDraft("");
+        clearDraftState();
         openFocusDraft();
       }
       return;
@@ -150,7 +201,7 @@ export function StreamComposer() {
     setSubmitting(true);
     try {
       await createNewNote(text, { openFocus });
-      setDraft("");
+      clearDraftState();
     } finally {
       setSubmitting(false);
     }
@@ -165,17 +216,17 @@ export function StreamComposer() {
         openFocus: false,
       });
       if (created) {
-        setDraft("");
+        clearDraftState();
       }
     } finally {
       setSubmitting(false);
     }
   };
 
-  const placeholderText =
-    view.kind === "topic"
-      ? t("composer.placeholderTopic", { topic: view.topic })
-      : t("composer.placeholderAll");
+  const currentTopic = getViewTopics(view)[0] ?? null;
+  const placeholderText = currentTopic
+    ? t("composer.placeholderTopic", { topic: currentTopic })
+    : t("composer.placeholderAll");
 
   return (
     <div
@@ -198,7 +249,22 @@ export function StreamComposer() {
         value={draft}
         onFocus={() => setFocused(true)}
         onBlur={() => setFocused(false)}
-        onChange={(e) => setDraft(e.target.value)}
+        onCompositionStart={() => {
+          composingRef.current = true;
+        }}
+        onCompositionEnd={(e) => {
+          composingRef.current = false;
+          const val = e.currentTarget.value;
+          setDraft(val);
+          setCommittedDraft(val);
+        }}
+        onChange={(e) => {
+          const val = e.target.value;
+          setDraft(val);
+          if (!composingRef.current) {
+            setCommittedDraft(val);
+          }
+        }}
         onKeyDown={(e) => {
           if (isImeComposing(e)) return;
           if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
@@ -219,10 +285,10 @@ export function StreamComposer() {
       />
 
       <div className="mt-1.5 flex items-center justify-between">
-        <div className="flex items-center">
-          {view.kind === "topic" && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {currentTopic && (
             <span className="rounded-md bg-[var(--mote-active)] px-2 py-0.5 text-[11px] text-[var(--mote-accent)]">
-              {view.topic}
+              {currentTopic}
             </span>
           )}
         </div>
@@ -279,6 +345,35 @@ export function StreamComposer() {
           </button>
         </div>
       </div>
+
+      {focused && relatedSuggestions.length > 0 && (
+        <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-[var(--mote-border)]/70 pt-2">
+          <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-[var(--mote-text-muted)]">
+            <Sparkles className="h-3 w-3 text-[var(--mote-accent)]/80" strokeWidth={1.8} />
+            <span>{t("composer.relatedHint")}</span>
+          </span>
+          {relatedSuggestions.map((hit) => {
+            const firstTopic = hit.note.topics?.[0] ?? null;
+            return (
+              <button
+                key={hit.note.id}
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => void openFocusModal(hit.note.id)}
+                title={hit.note.title}
+                className="inline-flex max-w-[220px] items-center gap-1 rounded-md border border-[var(--mote-border)] bg-[var(--mote-paper)]/80 px-2 py-0.5 text-[11.5px] text-[var(--mote-text-secondary)] transition-colors hover:border-[var(--mote-accent)]/40 hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
+              >
+                <span className="truncate">{hit.note.title}</span>
+                {firstTopic && (
+                  <span className="shrink-0 text-[10.5px] text-[var(--mote-accent)]/85">
+                    #{firstTopic}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }

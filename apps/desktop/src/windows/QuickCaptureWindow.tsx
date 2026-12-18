@@ -21,6 +21,7 @@ export function QuickCaptureWindow() {
   const [images, setImages] = useState<PendingImage[]>([]);
   const [phase, setPhase] = useState<WindowPhase>("enter");
   const [previewDoneBanner, setPreviewDoneBanner] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const imagesRef = useRef<PendingImage[]>([]);
@@ -52,6 +53,7 @@ export function QuickCaptureWindow() {
     const unsub = subscribeEvent("focus-quick-capture", () => {
       setPhase("enter");
       setPreviewDoneBanner(false);
+      setSaveError(null);
       focusInput();
     });
 
@@ -120,6 +122,7 @@ export function QuickCaptureWindow() {
 
   const handleCancel = () => {
     if (phase === "closing" || phase === "saving") return;
+    setSaveError(null);
     setPhase("closing");
     if (pendingTimerRef.current) clearTimeout(pendingTimerRef.current);
     pendingTimerRef.current = setTimeout(() => {
@@ -141,6 +144,7 @@ export function QuickCaptureWindow() {
       return;
     }
 
+    setSaveError(null);
     setPhase("saving");
     try {
       let targetNote = inProgressNoteRef.current;
@@ -177,6 +181,28 @@ export function QuickCaptureWindow() {
         });
       }
 
+      // 同步主窗自动归类触发规则（后台无阻塞，不阻塞速记窗秒关）：
+      // - 2~11 字极短随手记（short_note_fallback_mode !== "uncategorized"）：本地零 Token 秒归「随手记」；
+      // - ≥12 字：即便未配置云端 LLM，也允许触发后端确定性关键词/本地规则归类。
+      const savedNoteId = targetNote.id;
+      if (trimmed.length >= 2) {
+        void moteApi
+          .getConfig()
+          .then((cfg) => {
+            const autoOrg = cfg.auto_organize_enabled ?? true;
+            if (!autoOrg) return;
+            if (trimmed.length < 12) {
+              const allowQuickNotes =
+                (cfg.short_note_fallback_mode ?? "quick_notes") !== "uncategorized";
+              if (!allowQuickNotes) return;
+            }
+            return moteApi.aiOrganizeNote(savedNoteId);
+          })
+          .catch(() => {
+            // 后台归类偶发网络异常静默忽略，正文已安全落盘
+          });
+      }
+
       // 所有附件落盘成功后再统一释放 Blob URL，失败时预览图完好且可无损重试
       inProgressNoteRef.current = null;
       setPhase("saved");
@@ -196,6 +222,13 @@ export function QuickCaptureWindow() {
       }, 210);
     } catch (err) {
       console.error("速记保存失败", err);
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : typeof err === "string" && err
+            ? err
+            : t("toast.saveConflict");
+      setSaveError(msg);
       setPhase("enter");
     }
   };
@@ -242,6 +275,7 @@ export function QuickCaptureWindow() {
             onChange={(e) => {
               setText(e.target.value);
               if (previewDoneBanner) setPreviewDoneBanner(false);
+              if (saveError) setSaveError(null);
             }}
             onKeyDown={handleKeyDown}
             onPaste={(e) => void handlePaste(e)}
@@ -278,8 +312,15 @@ export function QuickCaptureWindow() {
         </div>
 
         <div className="flex items-center justify-between border-t border-[var(--mote-border)]/75 bg-[var(--mote-paper)]/60 px-4 py-2 text-[11.5px] text-[var(--mote-text-muted)]">
-          <div className="flex items-center gap-2">
-            {previewDoneBanner ? (
+          <div className="flex min-w-0 items-center gap-2">
+            {saveError ? (
+              <span
+                title={saveError}
+                className="truncate text-[var(--mote-danger)]"
+              >
+                {saveError}
+              </span>
+            ) : previewDoneBanner ? (
               <span className="flex items-center gap-1 text-[var(--mote-accent)]">
                 <Check className="h-3.5 w-3.5" />
                 <span>{t("quickCapture.savedBanner")}</span>

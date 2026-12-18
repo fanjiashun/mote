@@ -1,10 +1,22 @@
-import { useMemo } from "react";
+import { useRef, useState } from "react";
 import { ChevronsUp } from "lucide-react";
 import { useMoteStore } from "@/store/useMoteStore";
 import { useI18n } from "@/i18n";
 
+interface HoverTooltip {
+  label: string;
+  top: number;
+}
+
+// 悬停波峰宽度衰减（距离 0 -> 3），其余保持统一默认短横杠
+const WAVE_WIDTHS = [28, 20, 14, 10] as const;
+const BASE_WIDTH = 7;
+
 export function TimelineScrubber() {
   const { t } = useI18n();
+  const navRef = useRef<HTMLElement | null>(null);
+  const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
+  const [tooltip, setTooltip] = useState<HoverTooltip | null>(null);
   const months = useMoteStore((s) => s.timelineMonths);
   const anchoredMode = useMoteStore((s) => s.anchoredMode);
   const hasNewer = useMoteStore((s) => s.hasNewer);
@@ -15,61 +27,113 @@ export function TimelineScrubber() {
   const jumpToMonth = useMoteStore((s) => s.jumpToMonth);
   const resetToLatestStream = useMoteStore((s) => s.resetToLatestStream);
 
-  const maxCount = useMemo(
-    () => (months.length > 0 ? Math.max(1, ...months.map((m) => m.count)) : 1),
-    [months],
-  );
-
   if (months.length <= 1) return null;
+
+  const showTooltip = (el: HTMLElement, label: string) => {
+    const nav = navRef.current;
+    if (!nav) return;
+    const navRect = nav.getBoundingClientRect();
+    const elRect = el.getBoundingClientRect();
+    setTooltip({
+      label,
+      top: elRect.top - navRect.top + elRect.height / 2,
+    });
+  };
+
+  const clearHover = () => {
+    setHoveredIndex(null);
+    setTooltip(null);
+  };
 
   return (
     <nav
+      ref={navRef}
       aria-label={t("timeline.aria")}
-      className="pointer-events-auto absolute right-2 top-[116px] bottom-8 z-10 hidden w-14 flex-col items-end justify-start gap-1.5 overflow-y-auto py-2 pr-1 select-none md:flex no-scrollbar"
+      onMouseLeave={clearHover}
+      className="pointer-events-auto absolute left-3 top-1/2 z-30 hidden max-h-[calc(100%-32px)] -translate-y-1/2 flex-col items-start select-none md:flex"
     >
       {(anchoredMode || hasNewer) && (
         <button
           type="button"
-          title={t("timeline.backToLatestTooltip")}
+          aria-label={t("timeline.backToLatestTooltip")}
+          onMouseEnter={(e) => {
+            setHoveredIndex(null);
+            showTooltip(e.currentTarget, t("timeline.backToLatest"));
+          }}
+          onFocus={(e) => {
+            setHoveredIndex(null);
+            showTooltip(e.currentTarget, t("timeline.backToLatest"));
+          }}
+          onBlur={clearHover}
           onClick={() => void resetToLatestStream()}
-          className="mb-1 flex items-center gap-0.5 rounded-md bg-[var(--mote-accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--mote-accent)] transition-opacity hover:opacity-85"
+          className="mb-1 flex h-5 w-5 shrink-0 items-center justify-start rounded text-[var(--mote-accent)] transition-colors hover:opacity-80"
         >
-          <ChevronsUp className="h-2.5 w-2.5" />
-          <span>{t("timeline.backToLatest")}</span>
+          <ChevronsUp className="h-3 w-3" />
         </button>
       )}
-      {months.map((item) => {
-        const label = item.month.slice(2).replace("-", ".");
-        const dotSize = 3 + Math.round((item.count / maxCount) * 4);
-        const isCurrent = activeMonth === item.month;
-        return (
-          <button
-            key={item.month}
-            type="button"
-            title={t("timeline.monthTooltip", { month: item.month, count: item.count })}
-            onClick={() => void jumpToMonth(item.month)}
-            className={`group flex items-center gap-1.5 rounded px-1 py-0.5 text-[10.5px] tabular-nums transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)] ${
-              isCurrent
-                ? "font-medium text-[var(--mote-accent)]"
-                : "text-[var(--mote-text-muted)]"
-            }`}
-          >
-            <span
-              className={`transition-opacity group-hover:opacity-100 ${
-                isCurrent ? "opacity-100" : "opacity-70"
-              }`}
+
+      <div
+        onScroll={clearHover}
+        className="flex min-h-0 flex-col items-start overflow-y-auto py-1 no-scrollbar"
+      >
+        {months.map((item, idx) => {
+          const label = item.month.replace("-", ".");
+          const isCurrent = activeMonth === item.month;
+          const dist = hoveredIndex === null ? null : Math.abs(idx - hoveredIndex);
+          const isHovered = dist === 0;
+          const tickWidth =
+            dist !== null && dist < WAVE_WIDTHS.length ? WAVE_WIDTHS[dist] : BASE_WIDTH;
+
+          let barColorClass = "bg-[var(--mote-text-muted)]/30";
+          if (isHovered) {
+            barColorClass = "bg-[var(--mote-text)]";
+          } else if (isCurrent) {
+            barColorClass = "bg-[var(--mote-accent)]";
+          } else if (dist === 1) {
+            barColorClass = "bg-[var(--mote-text-muted)]/58";
+          } else if (dist === 2) {
+            barColorClass = "bg-[var(--mote-text-muted)]/46";
+          } else if (dist === 3) {
+            barColorClass = "bg-[var(--mote-text-muted)]/36";
+          }
+
+          return (
+            <button
+              key={item.month}
+              type="button"
+              aria-label={t("timeline.monthTooltip", { month: item.month, count: item.count })}
+              onMouseEnter={(e) => {
+                setHoveredIndex(idx);
+                showTooltip(e.currentTarget, label);
+              }}
+              onFocus={(e) => {
+                setHoveredIndex(idx);
+                showTooltip(e.currentTarget, label);
+              }}
+              onBlur={clearHover}
+              onClick={() => void jumpToMonth(item.month)}
+              className="flex h-3 w-8 shrink-0 items-center justify-start focus:outline-none"
             >
-              {label}
-            </span>
-            <span
-              className={`rounded-full bg-[var(--mote-accent)] transition-opacity group-hover:opacity-100 ${
-                isCurrent ? "opacity-100" : "opacity-45"
-              }`}
-              style={{ width: `${dotSize}px`, height: `${dotSize}px` }}
-            />
-          </button>
-        );
-      })}
+              <span
+                style={{ width: `${tickWidth}px` }}
+                className={`block rounded-full transition-[width,height,background-color] duration-150 ease-out ${
+                  isHovered ? "h-[2.5px]" : "h-[2px]"
+                } ${barColorClass}`}
+              />
+            </button>
+          );
+        })}
+      </div>
+
+      {tooltip && (
+        <div
+          role="tooltip"
+          style={{ top: `${tooltip.top}px` }}
+          className="pointer-events-none absolute left-full ml-1.5 -translate-y-1/2 whitespace-nowrap rounded-md border border-[var(--mote-border)] bg-[var(--mote-surface-elevated)] px-2 py-0.5 text-[11px] font-medium leading-tight tabular-nums text-[var(--mote-text)] shadow-[var(--mote-shadow-subtle)]"
+        >
+          {tooltip.label}
+        </div>
+      )}
     </nav>
   );
 }

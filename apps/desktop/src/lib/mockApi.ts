@@ -9,6 +9,8 @@ import { stripMarkdownPreview } from "@/lib/ime";
 import type {
   ActiveRecordingState,
   AppInfoDto,
+  ApplyAuditNoteChange,
+  ApplyAuditResult,
   AppStateDto,
   AskNotesResponse,
   AsrConnectionTestResult,
@@ -19,18 +21,21 @@ import type {
   AsrPresetsSnapshot,
   AsrSmokeTestResult,
   AudioPermissionStatus,
+  ClassificationAuditReport,
+  ClassificationRules,
   EcosystemStatus,
   EmbeddingPreset,
   GlobalConfig,
   InstallSkillResult,
   LlmConnectionTestResult,
+  MarkStreamSourceResult,
   MeetingTemplate,
   ModelDownloadProgress,
   ModelPresetsSnapshot,
   Note,
+  NoteKind,
   NoteSummary,
-  ReclusterMapping,
-  ReclusterReport,
+  ParsedNaturalQuery,
   RecordingMeta,
   RelatedNote,
   RelatedNotesResult,
@@ -40,6 +45,7 @@ import type {
   SearchNotesParams,
   StopRecordingResult,
   StreamCard,
+  StreamMergeProposal,
   StreamPage,
   StreamQueryParams,
   SummaryApplyMode,
@@ -48,8 +54,15 @@ import type {
   TopicInfo,
   TranscriptResponse,
   TranscriptSegment,
+  UndoAuditResult,
   UpdateStateDto,
 } from "@/types/mote";
+import { normalizeTopicList } from "@/types/mote";
+import type {
+  StreamExplorerData,
+  StreamExplorerNode,
+  TimelineElevationPoint,
+} from "@/types/explorer";
 
 // ============================================================================
 // Mock 内存数据库（仅浏览器预览模式按需动态加载，Tauri 生产环境零打包/零内存开销）
@@ -70,6 +83,11 @@ let mockSkillInstalled = true;
 const mockAssetStore: Record<string, string> = { ...MOCK_ASSETS };
 const mockTouchStore: Record<string, { last_touched_at: string; touch_count: number }> = {};
 const mockEventListeners = new Map<string, Set<(payload: unknown) => void>>();
+const MOCK_APP_VERSION = "dev-mock";
+let mockLastAuditUndo: {
+  auditId: string;
+  entries: Array<{ note_id: string; old_topics: string[]; new_topics: string[] }>;
+} | null = null;
 
 const mockAudioBlobUrls: Record<string, string> = {};
 const mockTranscriptStore: Record<string, TranscriptSegment[]> = {};
@@ -82,7 +100,7 @@ let mockRecordingTimer: ReturnType<typeof setInterval> | null = null;
 let mockRecordingSegments: TranscriptSegment[] = [];
 let mockUpdateState: UpdateStateDto = {
   status: "idle",
-  current_version: "0.1.0",
+  current_version: MOCK_APP_VERSION,
   available: null,
   downloaded_bytes: 0,
   total_bytes: null,
@@ -147,6 +165,9 @@ function toSummary(note: Note): NoteSummary {
     has_todo: m.has_todo,
     has_link: m.has_link,
     has_audio: Boolean(m.has_audio || (m.recordings && m.recordings.length > 0)),
+    note_kind:
+      m.note_kind ??
+      (m.has_audio || (m.recordings && m.recordings.length > 0) ? "meeting" : "note"),
     recording_count: m.recordings?.length ?? 0,
   };
 }
@@ -154,13 +175,19 @@ function toSummary(note: Note): NoteSummary {
 function buildMockStreamCards(params: StreamQueryParams): StreamCard[] {
   const source = params.inTrash ? mockTrash : mockNotes;
   const q = (params.query ?? "").trim().toLowerCase();
+  const requiredTopics = normalizeTopicList([...(params.topics ?? []), params.topic]);
   return [...source]
     .sort((a, b) => {
       const cmp = b.meta.created_at.localeCompare(a.meta.created_at);
       return cmp !== 0 ? cmp : b.meta.id.localeCompare(a.meta.id);
     })
     .filter((n) => {
-      if (params.topic && !n.meta.topics.includes(params.topic)) return false;
+      if (
+        requiredTopics.length > 0 &&
+        !requiredTopics.every((tp) => n.meta.topics.includes(tp))
+      ) {
+        return false;
+      }
       if (
         params.tag &&
         !n.meta.tags.some((t) => t.toLowerCase() === params.tag!.toLowerCase())
@@ -172,6 +199,14 @@ function buildMockStreamCards(params: StreamQueryParams): StreamCard[] {
       if (params.hasCode != null && n.meta.has_code !== params.hasCode) return false;
       if (params.hasTodo != null && n.meta.has_todo !== params.hasTodo) return false;
       if (params.hasLink != null && n.meta.has_link !== params.hasLink) return false;
+      if (params.noteKind) {
+        const effectiveKind: NoteKind =
+          n.meta.note_kind ??
+          (n.meta.has_audio || (n.meta.recordings && n.meta.recordings.length > 0)
+            ? "meeting"
+            : "note");
+        if (effectiveKind !== params.noteKind) return false;
+      }
       if (q) {
         const hay =
           `${n.meta.title}\n${n.body}\n${n.meta.topics.join(" ")}\n${n.meta.tags.join(" ")}`.toLowerCase();
@@ -247,7 +282,7 @@ function inferTopicsFromText(text: string): string[] {
   for (const [topic, keywords] of rules) {
     if (keywords.some((kw) => lower.includes(kw))) {
       matched.push(topic);
-      if (matched.length >= 2) break;
+      break;
     }
   }
   return matched;
@@ -620,14 +655,19 @@ export const mockApi = {
 
   async listNotes(params?: {
     topic?: string | null;
+    topics?: string[] | null;
     tag?: string | null;
     uncategorizedOnly?: boolean | null;
+    noteKind?: NoteKind | null;
     limit?: number | null;
     offset?: number | null;
   }): Promise<NoteSummary[]> {
     let filtered = [...mockNotes];
-    if (params?.topic) {
-      filtered = filtered.filter((n) => n.meta.topics.includes(params.topic!));
+    const requiredTopics = normalizeTopicList([...(params?.topics ?? []), params?.topic]);
+    if (requiredTopics.length > 0) {
+      filtered = filtered.filter((n) =>
+        requiredTopics.every((tp) => n.meta.topics.includes(tp)),
+      );
     }
     if (params?.tag) {
       filtered = filtered.filter((n) => n.meta.tags.includes(params.tag!));
@@ -635,16 +675,20 @@ export const mockApi = {
     if (params?.uncategorizedOnly) {
       filtered = filtered.filter((n) => n.meta.topics.length === 0);
     }
+    if (params?.noteKind) {
+      filtered = filtered.filter((n) => {
+        const kind: NoteKind =
+          n.meta.note_kind ??
+          (n.meta.has_audio || (n.meta.recordings && n.meta.recordings.length > 0)
+            ? "meeting"
+            : "note");
+        return kind === params.noteKind;
+      });
+    }
     filtered.sort((a, b) => b.meta.updated_at.localeCompare(a.meta.updated_at));
     const offset = params?.offset ?? 0;
     const limit = params?.limit ?? filtered.length;
     return filtered.slice(offset, offset + limit).map(toSummary);
-  },
-
-  async listTrash(): Promise<NoteSummary[]> {
-    return [...mockTrash]
-      .sort((a, b) => (b.meta.deleted_at ?? "").localeCompare(a.meta.deleted_at ?? ""))
-      .map(toSummary);
   },
 
   async getNote(id: string): Promise<Note> {
@@ -679,7 +723,7 @@ export const mockApi = {
     const hasExplicitTitle = Boolean(input.title && input.title.trim().length > 0);
     const topics =
       input.topics && input.topics.length > 0
-        ? input.topics
+        ? normalizeTopicList(input.topics).slice(0, 1)
         : inferTopicsFromText(`${input.title ?? ""} ${input.body}`);
     const note: Note = {
       meta: {
@@ -779,7 +823,9 @@ export const mockApi = {
         ...current.meta,
         title: input.title ?? current.meta.title,
         topics:
-          input.topics && canModifyTopics ? [...input.topics] : [...current.meta.topics],
+          input.topics && canModifyTopics
+            ? normalizeTopicList(input.topics).slice(0, 1)
+            : [...current.meta.topics],
         tags: input.tags ? [...input.tags] : [...current.meta.tags],
         summary: input.summary ?? current.meta.summary,
         topics_locked:
@@ -838,22 +884,44 @@ export const mockApi = {
       : params.days
         ? Date.now() - params.days * 24 * 60 * 60 * 1000
         : null;
+    const untilMs = params.until
+      ? new Date(
+          params.until.length === 10 ? `${params.until}T23:59:59.999Z` : params.until,
+        ).getTime()
+      : null;
 
+    const requiredTopics = normalizeTopicList([...(params.topics ?? []), params.topic]);
+    const useSoftTopics = Boolean(params.softTopics) && requiredTopics.length > 0;
     const hits: SearchHit[] = [];
     for (const note of mockNotes) {
-      if (params.topic && !note.meta.topics.includes(params.topic)) continue;
+      const hasAllRequiredTopics =
+        requiredTopics.length === 0 ||
+        requiredTopics.every((tp) => note.meta.topics.includes(tp));
+      if (!hasAllRequiredTopics && !useSoftTopics) {
+        continue;
+      }
+      const isSoftMatch = !hasAllRequiredTopics;
       if (params.tag && !note.meta.tags.includes(params.tag)) continue;
       if (params.uncategorizedOnly && note.meta.topics.length > 0) continue;
       if (params.hasImage && !note.meta.has_image) continue;
       if (params.hasCode && !note.meta.has_code) continue;
       if (params.hasTodo && !note.meta.has_todo) continue;
       if (params.hasLink && !note.meta.has_link) continue;
+      if (params.noteKind) {
+        const kind: NoteKind =
+          note.meta.note_kind ??
+          (note.meta.has_audio || (note.meta.recordings && note.meta.recordings.length > 0)
+            ? "meeting"
+            : "note");
+        if (kind !== params.noteKind) continue;
+      }
       if (sinceMs && new Date(note.meta.updated_at).getTime() < sinceMs) continue;
+      if (untilMs && new Date(note.meta.updated_at).getTime() > untilMs) continue;
 
       const haystack =
         `${note.meta.title} ${note.meta.summary} ${note.meta.topics.join(" ")} ${note.meta.tags.join(" ")} ${note.body}`.toLowerCase();
 
-      if (terms.length === 0) {
+      if (terms.length === 0 && !isSoftMatch) {
         const { snippet, matchLine } = buildSnippet(note, []);
         hits.push({
           note: toSummary(note),
@@ -861,13 +929,19 @@ export const mockApi = {
           match_line: matchLine,
           score: 1,
           match_kind: "keyword",
+          soft_matched: false,
         });
         continue;
       }
 
+      const effectiveTerms =
+        terms.length > 0
+          ? terms
+          : requiredTopics.map((tp) => tp.toLowerCase()).filter(Boolean);
+
       let score = 0;
       let keywordMatched = false;
-      for (const term of terms) {
+      for (const term of effectiveTerms) {
         if (note.meta.title.toLowerCase().includes(term)) {
           score += 3;
           keywordMatched = true;
@@ -886,8 +960,9 @@ export const mockApi = {
           内存: ["模型", "embedding", "onnx", "卸载"],
           待办: ["清单", "打磨", "todo"],
         };
+        const probeText = q || requiredTopics.join(" ").toLowerCase();
         for (const [key, synonyms] of Object.entries(semanticHints)) {
-          if (q.includes(key) || synonyms.some((s) => q.includes(s))) {
+          if (probeText.includes(key) || synonyms.some((s) => probeText.includes(s))) {
             if (haystack.includes(key) || synonyms.some((s) => haystack.includes(s))) {
               score += 0.9;
               break;
@@ -897,34 +972,79 @@ export const mockApi = {
       }
 
       if (score > 0) {
-        const { snippet, matchLine } = buildSnippet(note, terms);
+        const { snippet, matchLine } = buildSnippet(note, effectiveTerms);
         hits.push({
           note: toSummary(note),
           snippet,
           match_line: matchLine,
-          score,
+          score: isSoftMatch ? Number((score * 0.65).toFixed(3)) : score,
           match_kind: keywordMatched ? "hybrid" : "semantic",
+          soft_matched: isSoftMatch,
         });
       }
     }
 
     hits.sort((a, b) => {
+      const aSoft = a.soft_matched ? 1 : 0;
+      const bSoft = b.soft_matched ? 1 : 0;
+      if (aSoft !== bSoft) return aSoft - bSoft;
       if (b.score !== a.score) return b.score - a.score;
       return b.note.updated_at.localeCompare(a.note.updated_at);
     });
     return hits.slice(0, params.limit ?? 24);
   },
 
-  async askNotes(question: string, limit = 5): Promise<AskNotesResponse> {
+  async askNotes(
+    question: string,
+    limit = 5,
+    topics?: string[] | null,
+  ): Promise<AskNotesResponse> {
     await new Promise((r) => setTimeout(r, 260));
-    const hits = await mockApi.searchNotes({ query: question, limit, mode: "hybrid" });
+    const parsed = await mockApi.parseNaturalQuery(question);
+    const explicitTopics = topics ? normalizeTopicList(topics).slice(0, 1) : [];
+    const parsedTopics = normalizeTopicList([...(parsed.topics ?? []), parsed.topic]).slice(0, 1);
+    const effectiveTopics = explicitTopics.length > 0 ? explicitTopics : parsedTopics;
+    let hits = await mockApi.searchNotes({
+      query: parsed.semantic_query || question,
+      topic: effectiveTopics.length === 1 ? effectiveTopics[0] : null,
+      topics: effectiveTopics.length > 0 ? effectiveTopics : null,
+      softTopics: false,
+      noteKind:
+        parsed.note_kind_hint === "meeting" ||
+        parsed.note_kind_hint === "todo" ||
+        parsed.note_kind_hint === "idea" ||
+        parsed.note_kind_hint === "reference" ||
+        parsed.note_kind_hint === "note"
+          ? parsed.note_kind_hint
+          : null,
+      hasTodo: parsed.has_todo ?? null,
+      since: parsed.since ?? null,
+      until: parsed.until ?? null,
+      limit,
+      mode: "hybrid",
+    });
+    if (hits.length === 0 && parsedTopics.length > 0) {
+      hits = await mockApi.searchNotes({
+        query: question,
+        topic: explicitTopics.length === 1 ? explicitTopics[0] : null,
+        topics: explicitTopics.length > 0 ? explicitTopics : null,
+        softTopics: false,
+        limit,
+        mode: "hybrid",
+      });
+    }
     const chosen = hits.length > 0 ? hits.slice(0, Math.min(3, limit)) : [];
 
     if (chosen.length === 0) {
+      const scopeHint =
+        explicitTopics.length > 0
+          ? `瀑布流「${explicitTopics[0]}」中`
+          : "本地笔记中";
       return {
-        answer: `暂未在本地笔记中找到与「${question}」直接相关的片段。你可以按 Esc 返回或直接新建一篇记录。`,
+        answer: `暂未在${scopeHint}找到与「${question}」直接相关的片段。你可以按 Esc 返回或切回「全部」重试。`,
         used_llm: false,
         citations: [],
+        parsed_query: parsed,
       };
     }
 
@@ -943,6 +1063,71 @@ export const mockApi = {
       answer: `基于本地检索到的 ${citations.length} 篇相关笔记为你提炼如下（未配置云端 LLM 时由本地检索直出）：\n\n${bulletLines}\n\n点击任意引用角标可立即跳转原文核对。`,
       used_llm: false,
       citations,
+      parsed_query: parsed,
+    };
+  },
+
+  async parseNaturalQuery(query: string): Promise<ParsedNaturalQuery> {
+    const raw = query.trim();
+    let semantic = raw;
+    const topics: string[] = [];
+    let noteKindHint: string | null = null;
+    let hasTodo: boolean | null = null;
+    let since: string | null = null;
+    let until: string | null = null;
+    let timeLabel: string | null = null;
+
+    const knownTopics = Array.from(
+      new Set(mockNotes.flatMap((n) => n.meta.topics)),
+    ).sort((a, b) => b.length - a.length);
+    for (const candidate of knownTopics) {
+      if (candidate.length >= 2 && semantic.includes(candidate)) {
+        topics.push(candidate);
+        semantic = semantic.replace(candidate, " ").trim();
+        break;
+      }
+    }
+
+    const now = new Date();
+    const timeRules: Array<{ pattern: RegExp; label: string; days: number }> = [
+      { pattern: /今天|today/i, label: "今天", days: 1 },
+      { pattern: /昨天|yesterday/i, label: "昨天", days: 2 },
+      { pattern: /最近\s*7\s*天|近\s*7\s*天|这周|本周|last\s*7\s*days|this\s*week/i, label: "近 7 天", days: 7 },
+      { pattern: /上周|last\s*week/i, label: "上周", days: 14 },
+      { pattern: /上个月|上月|last\s*month/i, label: "上个月", days: 60 },
+      { pattern: /最近一个月|近\s*30\s*天|last\s*30\s*days/i, label: "近 30 天", days: 30 },
+    ];
+    for (const rule of timeRules) {
+      if (rule.pattern.test(semantic)) {
+        timeLabel = rule.label;
+        since = new Date(now.getTime() - rule.days * 24 * 60 * 60 * 1000).toISOString();
+        until = now.toISOString();
+        semantic = semantic.replace(rule.pattern, " ").trim();
+        break;
+      }
+    }
+
+    if (/会议纪要|会议记录|开会|纪要|meeting/i.test(semantic)) {
+      noteKindHint = "meeting";
+      semantic = semantic.replace(/会议纪要|会议记录|开会|纪要|meeting/gi, " ").trim();
+    }
+    if (/待办|todo|to-do|任务清单/i.test(semantic)) {
+      hasTodo = true;
+      semantic = semantic.replace(/待办|todo|to-do|任务清单/gi, " ").trim();
+    }
+
+    semantic = semantic.replace(/[的了吗呢？?，,。.]+/g, " ").replace(/\s+/g, " ").trim();
+
+    return {
+      raw_query: raw,
+      semantic_query: semantic,
+      topic: topics[0] ?? null,
+      topics,
+      note_kind_hint: noteKindHint,
+      has_todo: hasTodo,
+      since,
+      until,
+      time_label: timeLabel,
     };
   },
 
@@ -985,54 +1170,333 @@ export const mockApi = {
     return computeTaxonomy();
   },
 
-  async reclusterTopics(mappings?: ReclusterMapping[] | null): Promise<ReclusterReport> {
-    await new Promise((r) => setTimeout(r, 380));
-    let updated = 0;
-    let skipped = 0;
-    const total = mockNotes.length;
-    for (let i = 0; i < mockNotes.length; i += 1) {
-      const note = mockNotes[i];
-      if (note.meta.topics_locked) {
-        skipped += 1;
+  async getStreamExplorer(params?: {
+    query?: string | null;
+    selectedTopics?: string[] | null;
+    includeArchived?: boolean | null;
+    since?: string | null;
+    until?: string | null;
+  }): Promise<StreamExplorerData> {
+    const queryRaw = (params?.query ?? "").trim();
+    const queryLower = queryRaw.toLowerCase();
+    const selectedTopics = normalizeTopicList(params?.selectedTopics ?? []);
+    const includeArchived = Boolean(params?.includeArchived);
+    const sinceRaw = params?.since?.trim() || null;
+    const untilRaw = params?.until?.trim() || null;
+    const sinceMs = sinceRaw ? Date.parse(sinceRaw) : null;
+    const untilMs = untilRaw
+      ? Date.parse(untilRaw.length === 10 ? `${untilRaw}T23:59:59.999Z` : untilRaw)
+      : null;
+    const activeCutoff =
+      Date.now() - (mockConfig.active_topic_days || 30) * 24 * 60 * 60 * 1000;
+    const pinnedSet = new Set(mockConfig.pinned_streams ?? []);
+    const nowMs = Date.now();
+    const fiveDaysMs = 5 * 24 * 60 * 60 * 1000;
+
+    // 1. 统计全库所有流的聚合信息
+    const nodeMap = new Map<
+      string,
+      {
+        noteCount: number;
+        matchedCount: number;
+        todoCount: number;
+        meetingCount: number;
+        firstSeenAt: string;
+        lastUpdated: string;
+        sparkline: number[];
+      }
+    >();
+    const ensureNode = (name: string) => {
+      let entry = nodeMap.get(name);
+      if (!entry) {
+        entry = {
+          noteCount: 0,
+          matchedCount: 0,
+          todoCount: 0,
+          meetingCount: 0,
+          firstSeenAt: "",
+          lastUpdated: "",
+          sparkline: [0, 0, 0, 0, 0, 0],
+        };
+        nodeMap.set(name, entry);
+      }
+      return entry;
+    };
+
+    // 确保置顶流即使 0 篇也可见
+    for (const pinnedName of pinnedSet) {
+      ensureNode(pinnedName);
+    }
+
+    const monthCountMap = new Map<string, number>();
+
+    for (const n of mockNotes) {
+      const topics = normalizeTopicList(n.meta.topics);
+      const isMeeting =
+        n.meta.note_kind === "meeting" ||
+        Boolean(n.meta.has_audio || (n.meta.recordings && n.meta.recordings.length > 0));
+      const ageMs = Math.max(0, nowMs - Date.parse(n.meta.created_at));
+      const bucketFromEnd = Math.floor(ageMs / fiveDaysMs);
+      const bucketIdx = bucketFromEnd < 6 ? 5 - bucketFromEnd : -1;
+
+      const ym = n.meta.created_at.slice(0, 7);
+      if (/^\d{4}-\d{2}$/.test(ym)) {
+        monthCountMap.set(ym, (monthCountMap.get(ym) ?? 0) + 1);
+      }
+
+      for (const tp of topics) {
+        const entry = ensureNode(tp);
+        entry.noteCount += 1;
+        if (n.meta.has_todo) entry.todoCount += 1;
+        if (isMeeting) entry.meetingCount += 1;
+        if (!entry.firstSeenAt || n.meta.created_at < entry.firstSeenAt) {
+          entry.firstSeenAt = n.meta.created_at;
+        }
+        if (!entry.lastUpdated || n.meta.updated_at > entry.lastUpdated) {
+          entry.lastUpdated = n.meta.updated_at;
+        }
+        if (bucketIdx >= 0) {
+          entry.sparkline[bucketIdx] += 1;
+        }
+      }
+    }
+
+    // 2. 筛选命中集合（单流筛选 + query 文本过滤 + since/until 时间过滤）
+    const matchesTimeRange = (n: Note) => {
+      const createdMs = Date.parse(n.meta.created_at);
+      if (sinceMs !== null && !Number.isNaN(sinceMs) && createdMs < sinceMs) return false;
+      if (untilMs !== null && !Number.isNaN(untilMs) && createdMs > untilMs) return false;
+      return true;
+    };
+    const hasFilter =
+      selectedTopics.length > 0 ||
+      queryLower.length > 0 ||
+      sinceRaw !== null ||
+      untilRaw !== null;
+    const matchedNotes = mockNotes.filter((n) => {
+      if (!matchesTimeRange(n)) return false;
+      if (
+        selectedTopics.length > 0 &&
+        !selectedTopics.every((tp) => n.meta.topics.includes(tp))
+      ) {
+        return false;
+      }
+      if (queryLower) {
+        const hay =
+          `${n.meta.title}\n${n.meta.summary}\n${n.body}\n${n.meta.topics.join(" ")}\n${n.meta.tags.join(" ")}`.toLowerCase();
+        if (!hay.includes(queryLower)) return false;
+      }
+      return true;
+    });
+
+    for (const n of matchedNotes) {
+      const topics = normalizeTopicList(n.meta.topics);
+      for (const tp of topics) {
+        const entry = ensureNode(tp);
+        entry.matchedCount += 1;
+      }
+    }
+
+    // 3. 构造 StreamExplorerNode 列表（过滤 archived）
+    const streams: StreamExplorerNode[] = [];
+    for (const [name, info] of nodeMap.entries()) {
+      const latestMs = info.lastUpdated ? Date.parse(info.lastUpdated) : 0;
+      const pinned = pinnedSet.has(name);
+      const archived = !pinned && info.noteCount > 0 && latestMs < activeCutoff;
+      if (archived && !includeArchived && !selectedTopics.includes(name)) {
         continue;
       }
-      if (mappings && mappings.length > 0) {
-        let changed = false;
-        const mapped = note.meta.topics.map((t) => {
-          const hit = mappings.find((m) => m.from.includes(t));
-          if (hit) {
-            changed = true;
-            return hit.to;
-          }
-          return t;
-        });
-        if (changed) {
-          note.meta.topics = Array.from(new Set(mapped));
-          updated += 1;
-        }
-      } else {
-        const inferred = inferTopicsFromText(`${note.meta.title} ${note.body}`);
-        if (inferred.length > 0 && inferred.join("|") !== note.meta.topics.join("|")) {
-          note.meta.topics = inferred;
-          updated += 1;
-        }
-      }
-      if ((i + 1) % 10 === 0 || i + 1 === total) {
-        emitMockEvent("recluster-progress", {
-          stage: "writing",
-          scanned: i + 1,
-          updated,
-          total,
+      streams.push({
+        name,
+        note_count: info.noteCount,
+        matched_count: hasFilter ? info.matchedCount : info.noteCount,
+        todo_count: info.todoCount,
+        meeting_count: info.meetingCount,
+        first_seen_at: info.firstSeenAt || null,
+        last_updated_at: info.lastUpdated,
+        sparkline: info.sparkline,
+        pinned,
+        archived,
+      });
+    }
+    streams.sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      if (b.matched_count !== a.matched_count) return b.matched_count - a.matched_count;
+      if (b.note_count !== a.note_count) return b.note_count - a.note_count;
+      return b.last_updated_at.localeCompare(a.last_updated_at);
+    });
+
+    // 4. 即时命中预览笔记（仅当有筛选条件时返回前 8 条，按 created_at DESC）
+    const preview_notes = hasFilter
+      ? [...matchedNotes]
+          .sort((a, b) => b.meta.created_at.localeCompare(a.meta.created_at))
+          .slice(0, 8)
+          .map(toSummary)
+      : [];
+
+    // 5. 语义/关键词兜底相关笔记（未归入当前流但内容包含流名或查询词）
+    const matchedIdSet = new Set(matchedNotes.map((n) => n.meta.id));
+    const related_notes =
+      selectedTopics.length > 0
+        ? mockNotes
+            .filter((n) => {
+              if (matchedIdSet.has(n.meta.id)) return false;
+              if (!matchesTimeRange(n)) return false;
+              const hay =
+                `${n.meta.title}\n${n.meta.summary}\n${n.body}\n${n.meta.tags.join(" ")}`.toLowerCase();
+              const topicHit = selectedTopics.some((tp) => hay.includes(tp.toLowerCase()));
+              const queryHit = queryLower ? hay.includes(queryLower) : false;
+              return topicHit || queryHit;
+            })
+            .sort((a, b) => b.meta.created_at.localeCompare(a.meta.created_at))
+            .slice(0, 6)
+            .map(toSummary)
+        : [];
+
+    // 6. 登山时间海拔曲线（按月聚合）
+    const sortedMonths = Array.from(monthCountMap.keys()).sort();
+    let cumulative = 0;
+    const timeline_elevation: TimelineElevationPoint[] = sortedMonths.map((ym) => {
+      const count = monthCountMap.get(ym) ?? 0;
+      cumulative += count;
+      const [yStr, mStr] = ym.split("-");
+      const lastDay = new Date(Number(yStr), Number(mStr), 0).getDate();
+      return {
+        label: ym,
+        start_date: `${ym}-01`,
+        end_date: `${ym}-${String(lastDay).padStart(2, "0")}`,
+        new_count: count,
+        cumulative_count: cumulative,
+      };
+    });
+
+    return {
+      total_notes: mockNotes.length,
+      matched_notes: matchedNotes.length,
+      selected_topics: selectedTopics.slice(0, 1),
+      query: queryRaw,
+      streams,
+      preview_notes,
+      related_notes,
+      timeline_elevation,
+    };
+  },
+
+  async auditClassification(): Promise<ClassificationAuditReport> {
+    await new Promise((r) => setTimeout(r, 240));
+    const total = mockNotes.length;
+    const locked = mockNotes.filter((n) => n.meta.topics_locked).length;
+    const changes: ClassificationAuditReport["changes"] = [];
+    for (const note of mockNotes) {
+      if (note.meta.topics_locked) continue;
+      if (note.meta.topics.length === 0) {
+        changes.push({
+          note_id: note.meta.id,
+          title: note.meta.title,
+          snippet: note.meta.summary || note.body.slice(0, 80),
+          old_topics: [],
+          new_topics: ["产品设计"],
+          change_kind: "assign_uncategorized",
+          reason: "未分类笔记与已有健康流语义匹配",
+          confidence: 0.86,
         });
       }
     }
-    emitMockEvent("vault-changed", { paths: [] });
+    const kept = Math.max(0, total - locked - changes.length);
     return {
-      scanned_notes: mockNotes.length,
-      updated_notes: updated,
-      skipped_locked_notes: skipped,
-      merged_aliases: mappings?.length ?? 0,
+      audit_id: `mock-audit-${Date.now()}`,
+      generated_at: new Date().toISOString(),
+      summary: {
+        total_notes: total,
+        locked_count: locked,
+        kept_count: kept,
+        fix_misplaced_count: 0,
+        remove_noise_count: 0,
+        assign_uncategorized_count: changes.length,
+        merge_streams_count: 0,
+        used_llm: Boolean(mockConfig.llm_base_url && mockConfig.llm_model),
+        model_engine: "mock-local",
+      },
+      stream_merges: [],
+      changes,
     };
+  },
+
+  async applyClassificationAudit(params: {
+    auditId: string;
+    changes: ApplyAuditNoteChange[];
+    streamMerges?: StreamMergeProposal[] | null;
+  }): Promise<ApplyAuditResult> {
+    let updated = 0;
+    const undoEntries: Array<{ note_id: string; old_topics: string[]; new_topics: string[] }> = [];
+    for (const item of params.changes) {
+      const idx = mockNotes.findIndex((n) => n.meta.id === item.note_id);
+      if (idx < 0 || mockNotes[idx].meta.topics_locked) continue;
+      const oldTopics = [...mockNotes[idx].meta.topics];
+      mockNotes[idx] = {
+        ...mockNotes[idx],
+        meta: {
+          ...mockNotes[idx].meta,
+          topics: normalizeTopicList(item.new_topics),
+          version: mockNotes[idx].meta.version + 1,
+        },
+      };
+      undoEntries.push({
+        note_id: item.note_id,
+        old_topics: oldTopics,
+        new_topics: [...mockNotes[idx].meta.topics],
+      });
+      updated += 1;
+    }
+    mockLastAuditUndo = { auditId: params.auditId, entries: undoEntries };
+    return {
+      audit_id: params.auditId,
+      updated_notes: updated,
+      merged_streams: params.streamMerges?.length ?? 0,
+      skipped_changed_notes: 0,
+      can_undo: undoEntries.length > 0,
+    };
+  },
+
+  async undoClassificationAudit(auditId: string): Promise<UndoAuditResult> {
+    if (!mockLastAuditUndo || mockLastAuditUndo.auditId !== auditId) {
+      throw new Error("当前没有可撤销的分类整理记录");
+    }
+    let restored = 0;
+    for (const entry of mockLastAuditUndo.entries) {
+      const idx = mockNotes.findIndex((n) => n.meta.id === entry.note_id);
+      if (idx < 0 || mockNotes[idx].meta.topics_locked) continue;
+      mockNotes[idx] = {
+        ...mockNotes[idx],
+        meta: {
+          ...mockNotes[idx].meta,
+          topics: entry.old_topics,
+          version: mockNotes[idx].meta.version + 1,
+        },
+      };
+      restored += 1;
+    }
+    mockLastAuditUndo = null;
+    return {
+      audit_id: auditId,
+      restored_notes: restored,
+      skipped_modified_notes: 0,
+    };
+  },
+
+  async getClassificationRules(): Promise<ClassificationRules> {
+    return { stream_descriptions: {}, keyword_rules: [] };
+  },
+
+  async saveClassificationRules(rules: ClassificationRules): Promise<ClassificationRules> {
+    return rules;
+  },
+
+  async markStreamSource(
+    topic: string,
+    source: "manual" | "imported" | "ai",
+  ): Promise<MarkStreamSourceResult> {
+    return { topic, source, updated_notes: 0 };
   },
 
   async trashNote(id: string): Promise<NoteSummary> {
@@ -1400,7 +1864,7 @@ export const mockApi = {
     const target = mockNotes[targetIdx];
     const source = mockNotes[sourceIdx];
     const mergedBody = [target.body.trimEnd(), source.body.trim()].filter(Boolean).join("\n\n");
-    const topics = Array.from(new Set([...target.meta.topics, ...source.meta.topics]));
+    const topics = normalizeTopicList([...target.meta.topics, ...source.meta.topics]).slice(0, 1);
     const updated = await mockApi.updateNoteContent({
       id: targetId,
       body: mergedBody,
@@ -1597,12 +2061,6 @@ export const mockApi = {
 
   async hideQuickCapture(): Promise<void> {
     emitMockEvent("quick-capture-hidden");
-  },
-
-  async openMainAndSelect(noteId?: string | null): Promise<void> {
-    if (noteId) {
-      emitMockEvent("select-note", { note_id: noteId });
-    }
   },
 
   async getAsrModelStatus(): Promise<AsrModelStatus> {
@@ -2041,7 +2499,7 @@ export const mockApi = {
   async getAppInfo(): Promise<AppInfoDto> {
     return {
       name: "Mote",
-      version: "0.1.0",
+      version: MOCK_APP_VERSION,
       os: "macos",
       arch: "aarch64",
       platform_label: "macOS (Browser Preview)",
@@ -2049,7 +2507,7 @@ export const mockApi = {
       in_app_update_ready: false,
       repository_url: "https://github.com/fanjiashun/mote",
       releases_url: "https://github.com/fanjiashun/mote/releases",
-      cli_version: "0.1.0",
+      cli_version: MOCK_APP_VERSION,
     };
   },
 

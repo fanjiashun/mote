@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -10,8 +10,11 @@ use serde_json::{json, Value};
 use crate::config::GlobalConfig;
 use crate::embedder::{l2_normalize, Embedder, LocalLexicalEmbedder};
 use crate::error::{MoteError, Result};
-use crate::model::{Note, SearchHit, TaxonomyOverview, TopicCorrection};
-use crate::organize::{is_placeholder_topic, strip_non_semantic_markup, truncate_chars};
+use crate::model::{Note, SearchHit, TopicCorrection};
+use crate::organize::{
+    is_generic_topic_name, is_offline_compound_topic_name, is_placeholder_topic,
+    strip_non_semantic_markup, truncate_chars,
+};
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(45);
@@ -97,6 +100,138 @@ where
         }
     }
     unreachable!()
+}
+
+/// 语义召回后的单个候选瀑布流上下文（含用户流说明与代表标题，消除流名多义性）
+#[derive(Debug, Clone)]
+pub struct CandidateStreamContext {
+    pub name: String,
+    pub note_count: usize,
+    pub pinned: bool,
+    pub sample_titles: Vec<String>,
+    /// 用户在设置中为该流编写的语义说明（"放什么 / 不放什么"），作为最高语义权威
+    pub description: Option<String>,
+}
+
+/// 统一分类判定策略（新笔记归类与老文件体检共享同一份单流规则内核，防止两边漂移）
+#[derive(Debug, Clone)]
+pub struct ClassificationPromptPolicy {
+    pub auto_create_stream_enabled: bool,
+    /// "quick_notes"（极短随手记归入「随手记」） | "uncategorized"（留白在「全部」）
+    pub short_note_fallback_mode: String,
+    pub custom_prompt: String,
+}
+
+impl Default for ClassificationPromptPolicy {
+    fn default() -> Self {
+        Self {
+            auto_create_stream_enabled: true,
+            short_note_fallback_mode: "quick_notes".to_string(),
+            custom_prompt: String::new(),
+        }
+    }
+}
+
+impl ClassificationPromptPolicy {
+    pub fn from_config(cfg: &GlobalConfig) -> Self {
+        Self {
+            auto_create_stream_enabled: cfg.auto_create_stream_enabled,
+            short_note_fallback_mode: cfg.short_note_fallback_mode.clone(),
+            custom_prompt: cfg.custom_classification_prompt.trim().to_string(),
+        }
+    }
+}
+
+/// 格式化候选流清单（自动注入用户编写的「流说明」作为最高语义约束）
+fn format_stream_catalog_lines(streams: &[CandidateStreamContext], limit: usize) -> Vec<String> {
+    let mut lines = Vec::with_capacity(streams.len().min(limit));
+    for c in streams.iter().take(limit) {
+        let clean = c.name.trim();
+        if clean.is_empty() || is_placeholder_topic(clean) {
+            continue;
+        }
+        let pin_mark = if c.pinned { "·置顶" } else { "" };
+        let mut line = format!("- {}（{}篇{}）", clean, c.note_count, pin_mark);
+        if let Some(desc) = c.description.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            line.push_str(&format!("【用户规则：{}】", truncate_chars(desc, 80)));
+        }
+        if !c.sample_titles.is_empty() {
+            let examples: Vec<String> = c
+                .sample_titles
+                .iter()
+                .take(3)
+                .map(|t| truncate_chars(t.trim(), 20))
+                .collect();
+            line.push_str(&format!(" 例：{}", examples.join(" / ")));
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+/// 新笔记归类与老文件体检共享的单流极简三分支分类核心契约（Single Source of Truth）
+fn build_shared_classification_rules(policy: &ClassificationPromptPolicy) -> String {
+    let short_rule = if policy.short_note_fallback_mode == "uncategorized" {
+        "【情况 C · 极短/无明确主题随手记】：内容极短、测试性或纯生活碎片，返回空数组 []（留白在「全部」）。"
+    } else {
+        "【情况 C · 极短/无明确主题随手记】：内容极短、测试性（如随手测试一句话）或纯生活碎片，统一归入「随手记」，不要强造冷门分类。"
+    };
+    let create_rule = if policy.auto_create_stream_enabled {
+        concat!(
+            "【情况 B · 明确独立主题新建 1 个流】：若已有流均不匹配，按以下优先级决定唯一主瀑布流（2~6 字干净短名，无数字编号、无「·」拼接符，不与已有流同义重复）：\n",
+            "  - 若内容属于明确的长期项目、特定客户或专门领域，直接用该具体对象/领域名新建 1 个流；\n",
+            "  - 若属于常见通用记录形态且库中尚无同义已有流，优先复用以下通用标准流名（避免同义分裂，绝不预造冷门孤岛流）：\n",
+            "    · 读书/课程/语言/技能知识沉淀 →「学习笔记」\n",
+            "    · 创意点子/产品构想/零散灵感 →「灵感想法」\n",
+            "    · 软件折腾/配置技巧/效率或AI工具 →「工具效率」\n",
+            "    · 阶段总结/复盘反思/深度感悟 →「复盘思考」\n",
+            "    · 泛例会/跨团队评审/无单一项目的会议 →「会议纪要」\n",
+            "    · 极短记录/生活碎片/测试随手记 →「随手记」\n",
+            "  - 注意：若「已有健康瀑布流清单」中已存在用户自己的同义流（如用户已建「AI工具」「读书笔记」），务必按情况 A 直接复用已有流，绝不重复新建。"
+        )
+    } else {
+        "【新建流已关闭】：用户已关闭自动新建瀑布流，请严格只从「已有健康瀑布流清单」中选择最匹配的那 1 个；若均不匹配则按情况 C 处理，绝不新建流名。"
+    };
+
+    let mut rules = format!(
+        "核心归类判定内核（严格遵循「一篇文章只属于一个瀑布流」单流极简原则，每篇最多输出 1 个最核心主瀑布流，严禁多流叠加）：\n\
+        1. 【流名与用户规则忠实】：严格依据流名本身的真实语义及【用户规则】判断，绝不把无关内容硬塞进不匹配的大流。\n\
+        2. 【情况 A · 直接匹配已有流】：若内容与某个已有瀑布流高度契合，直接原样复写最匹配的 1 个已有流名（不要改写大小写/空格）。\n\
+        3. {create_rule}\n\
+        4. 【会议录音专项规则】：若笔记含会议录音/逐字稿或属于会议记录——若明确围绕某个特定客户或具体项目展开，优先直接归入该项目/客户流；若是泛泛的内部例会、跨团队评审、头脑风暴或无单一具体项目归属的会议，统一归入「会议纪要」，不被逐字稿里的局部闲聊带偏。\n\
+        5. {short_rule}\n\
+        6. 【禁止项】：每篇最多 1 个流（多维检索交给 tags）；严禁造对象+领域拼接名；除用户明确置顶或受保护原流外，严禁输出「项目」「记录」「工作」「笔记」「文档」「资料」「汇总」「整理」「未分类」「其他」等空泛容器词；严禁输出该笔记的「禁止流」列表中的流名。"
+    );
+
+    if !policy.custom_prompt.is_empty() {
+        rules.push_str("\n7. 【用户补充自定义偏好】：");
+        rules.push_str(&truncate_chars(&policy.custom_prompt, 300));
+    }
+    rules
+}
+
+/// 老文件分类体检：待 LLM 复核的单篇疑似错配或未分类样本
+#[derive(Debug, Clone)]
+pub struct AuditLlmReviewItem {
+    pub note_id: String,
+    pub title: String,
+    pub excerpt: String,
+    pub current_topics: Vec<String>,
+    pub diagnostic: String,
+    pub suggested_candidates: Vec<String>,
+    /// 本篇受保护的标签（用户手动/关键词强规则命中），LLM 绝不可移除
+    pub protected_topics: Vec<String>,
+    /// 本篇禁止归入的标签（用户曾点 × 移出的负样本或关键词排除规则）
+    pub forbidden_topics: Vec<String>,
+}
+
+/// 老文件分类体检：LLM 返回的单篇复核裁决
+#[derive(Debug, Clone)]
+pub struct AuditLlmDecision {
+    pub note_id: String,
+    pub keep_original: bool,
+    pub topics: Vec<String>,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -417,108 +552,416 @@ impl LlmClient {
         Ok(extract_model_ids(&value))
     }
 
-    /// 结合现有活跃主题与用户历史纠偏样本，为笔记生成标题、一句话摘要、1~2 个主题和 2~5 个标签
-    pub fn organize_note(
+    /// 统一单流三分支精准归类（Stage 2）：
+    /// - 接收经本地 Embedding 语义召回的相关候选流（附用户流说明与代表标题）与最相似历史正/负纠偏样本；
+    /// - 拼接录音逐字稿，且不传入粗糙本地预猜消除锚定偏置；
+    /// - 共享 `build_shared_classification_rules` 单流三分支契约（匹配已有 / 明确主题新建 / 极短随手记或留白）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn organize_note_with_recalled_context(
         &self,
         note: &Note,
-        taxonomy: &TaxonomyOverview,
-        corrections: &[TopicCorrection],
-    ) -> Result<AiOrganizeSuggestion> {
-        self.organize_note_with_streams(note, taxonomy, corrections, &[])
-    }
-
-    /// 结合现有活跃主题、用户新建的空瀑布流与历史纠偏样本，为笔记生成标题、摘要、主题与检索关键词
-    pub fn organize_note_with_streams(
-        &self,
-        note: &Note,
-        taxonomy: &TaxonomyOverview,
-        corrections: &[TopicCorrection],
+        transcript_text: &str,
+        candidate_streams: &[CandidateStreamContext],
+        relevant_corrections: &[TopicCorrection],
         pinned_streams: &[String],
+        policy: &ClassificationPromptPolicy,
+        forbidden_topics: &[String],
     ) -> Result<AiOrganizeSuggestion> {
-        let mut seen_active = BTreeSet::new();
-        let mut active_topics: Vec<String> = Vec::new();
-        // 先纳入用户手动创建的瀑布流（含空流）
+        let mut allowed_override: HashSet<String> = HashSet::new();
         for s in pinned_streams {
-            let clean = s.trim();
-            if !clean.is_empty() && !is_placeholder_topic(clean) && seen_active.insert(clean.to_string()) {
-                let count = taxonomy
-                    .active_topics
-                    .iter()
-                    .find(|t| t.name == clean)
-                    .map(|t| t.note_count)
-                    .unwrap_or(0);
-                active_topics.push(format!("{}({})", clean, count));
+            let clean = s.trim().trim_start_matches('#').trim();
+            if !clean.is_empty() {
+                allowed_override.insert(clean.to_string());
             }
         }
-        for t in taxonomy.active_topics.iter().take(24) {
-            let clean = t.name.trim();
-            if !clean.is_empty() && !is_placeholder_topic(clean) && seen_active.insert(clean.to_string()) {
-                active_topics.push(format!("{}({})", clean, t.note_count));
+        for c in candidate_streams {
+            let clean = c.name.trim();
+            if !clean.is_empty() && !is_placeholder_topic(clean) {
+                if c.pinned {
+                    allowed_override.insert(clean.to_string());
+                }
             }
         }
+        if policy.short_note_fallback_mode != "uncategorized" {
+            allowed_override.insert("随手记".to_string());
+        }
 
-        let archived_topics: Vec<String> = taxonomy
-            .archived_topics
-            .iter()
-            .filter(|t| !is_placeholder_topic(&t.name))
-            .take(12)
-            .map(|t| t.name.clone())
-            .collect();
+        let stream_lines = format_stream_catalog_lines(candidate_streams, 36);
 
-        let correction_examples: Vec<String> = corrections
+        let correction_examples: Vec<String> = relevant_corrections
             .iter()
-            .rev()
-            .filter(|c| c.topics.iter().any(|t| !is_placeholder_topic(t)))
-            .take(10)
+            .filter(|c| {
+                c.topics.iter().any(|t| !is_placeholder_topic(t)) || !c.removed_topics.is_empty()
+            })
+            .take(6)
             .map(|c| {
-                format!(
-                    "- 样本「{}」 => 主题 {:?}",
-                    truncate_chars(&c.sample_text, 80),
-                    c.topics
-                )
+                if c.removed_topics.is_empty() {
+                    format!(
+                        "- 「{}」 => 归入 {:?}",
+                        truncate_chars(&c.sample_text, 72),
+                        c.topics
+                    )
+                } else {
+                    format!(
+                        "- 「{}」 => 归入 {:?}（用户曾移出：{:?}）",
+                        truncate_chars(&c.sample_text, 72),
+                        c.topics,
+                        c.removed_topics
+                    )
+                }
             })
             .collect();
 
-        let system_prompt = concat!(
-            "你是极简本地笔记应用 Mote 的归类助手。请严格输出单个合法 JSON 对象，不要包含多余解释。\n",
-            "JSON 字段要求：\n",
-            "- title: 精炼自然的中文或中英标题（不超过 24 字）\n",
-            "- summary: 直接概括核心信息的一句话摘要（不超过 80 字，禁止使用“用户认为/这篇笔记记录了”等第三人称机器腔）\n",
-            "- topics: 1~2 个简短清晰的高层瀑布流主题（2~6 字）。仅当笔记语义与已有瀑布流确实高度贴合时才复用已有主题；若明显属于新领域（如影视、旅行、读书、技术、日常等），请果断新建准确主题。严禁强行归入无关主题，严禁输出“无标题/未分类/其他/默认”等占位词\n",
-            "- tags: 2~5 个精炼关键词标签数组（不带 # 号）"
+        let shared_rules = build_shared_classification_rules(policy);
+        let system_prompt = format!(
+            "你是极简本地笔记应用 Mote 的精准归类助手。请严格输出单个合法 JSON 对象，不要包含任何多余解释。\n\
+            JSON 字段要求：\n\
+            - title: 精炼自然的中文或中英标题（不超过 24 字）\n\
+            - summary: 直接概括核心信息的一句话摘要（不超过 80 字，禁止“用户认为/这篇笔记记录了”等机器腔）\n\
+            - topics: 0 或 1 个最核心的主瀑布流数组（单流原则，绝不返回多个流）\n\
+            - tags: 2~5 个精炼高召回检索关键词数组（不带 # 号，用于多维度搜索找回）\n\n\
+            {shared_rules}"
         );
 
-        let body_excerpt = truncate_chars(&note.body, 2800);
+        let body_excerpt = truncate_chars(&note.body, 2600);
+        let transcript_block = if transcript_text.trim().is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n录音逐字稿节选：\n{}\n",
+                truncate_chars(transcript_text.trim(), 1400)
+            )
+        };
+        let title_hint = if is_placeholder_topic(&note.meta.title) {
+            "（尚未命名）"
+        } else {
+            note.meta.title.as_str()
+        };
+        let forbidden_block = if forbidden_topics.is_empty() {
+            String::new()
+        } else {
+            format!("\n禁止流（用户已明确移出或排除，绝不可选）：{:?}", forbidden_topics)
+        };
         let user_prompt = format!(
-            "当前已有瀑布流（含空流）：{}\n历史归档主题：{}\n用户历史纠偏样本：\n{}\n\n待整理笔记：\n原标题：{}\n现有主题：{:?}\n现有标签：{:?}\n正文：\n{}\n\n请只返回 JSON：",
-            if active_topics.is_empty() {
-                "暂无".to_string()
+            "已有健康瀑布流清单（已按相关性召回）：\n{}\n\n最相似的历史人工纠偏参考：\n{}\n\n待整理笔记：\n标题：{}\n现有标签：{:?}{}\n正文：\n{}{}\n请只返回 JSON：",
+            if stream_lines.is_empty() {
+                "暂无已有瀑布流".to_string()
             } else {
-                active_topics.join("、")
-            },
-            if archived_topics.is_empty() {
-                "暂无".to_string()
-            } else {
-                archived_topics.join("、")
+                stream_lines.join("\n")
             },
             if correction_examples.is_empty() {
                 "暂无".to_string()
             } else {
                 correction_examples.join("\n")
             },
-            note.meta.title,
-            note.meta.topics,
+            title_hint,
             note.meta.tags,
-            body_excerpt
+            forbidden_block,
+            body_excerpt,
+            transcript_block
         );
 
-        let content = self.chat_completion(system_prompt, &user_prompt, 0.2)?;
-        parse_organize_suggestion(&content)
+        let content = self.chat_completion(&system_prompt, &user_prompt, 0.15)?;
+        let mut suggestion = parse_organize_suggestion_with_allowed(&content, &allowed_override)?;
+        if !forbidden_topics.is_empty() {
+            let forb: HashSet<&str> = forbidden_topics.iter().map(String::as_str).collect();
+            suggestion.topics.retain(|t| !forb.contains(t.as_str()));
+        }
+        if !policy.auto_create_stream_enabled {
+            let existing: HashSet<&str> = candidate_streams
+                .iter()
+                .map(|c| c.name.as_str())
+                .chain(pinned_streams.iter().map(String::as_str))
+                .collect();
+            suggestion.topics.retain(|t| {
+                existing.contains(t.as_str())
+                    || (policy.short_note_fallback_mode != "uncategorized" && t == "随手记")
+            });
+        }
+        suggestion.topics.truncate(1);
+        Ok(suggestion)
     }
 
-    /// 单次批量为多个语义聚类簇生成简短清晰的高层瀑布流主题名（2~6 字）。
-    /// 返回与 `clusters` 等长的列表；若某个簇的返回值为无效占位词则对应位置为 `None`，便于调用方单簇降级。
+    /// 老文件分类体检批量复核（每批最多 12 篇，与新笔记共享同一单流三分支判定内核）：
+    /// - 严格保护手动标签与项目流，并在返回前硬拦截 `forbidden_topics` 与 `·` 拼接名；
+    /// - 忠实流名语义与用户流说明；
+    /// - 任意单批失败记录日志，若全部批次均失败显式返回 `Err`，绝不静默吞错。
+    pub fn review_audit_candidates_batch(
+        &self,
+        items: &[AuditLlmReviewItem],
+        healthy_streams: &[CandidateStreamContext],
+        pinned_streams: &[String],
+        policy: &ClassificationPromptPolicy,
+    ) -> Result<Vec<AuditLlmDecision>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut allowed_override: HashSet<String> = HashSet::new();
+        for s in pinned_streams {
+            let clean = s.trim().trim_start_matches('#').trim();
+            if !clean.is_empty() {
+                allowed_override.insert(clean.to_string());
+            }
+        }
+        for h in healthy_streams {
+            let clean = h.name.trim();
+            if !clean.is_empty() {
+                allowed_override.insert(clean.to_string());
+            }
+        }
+        for item in items {
+            for cur in item.current_topics.iter().chain(item.protected_topics.iter()) {
+                let clean = cur.trim().trim_start_matches('#').trim();
+                if !clean.is_empty()
+                    && !is_placeholder_topic(clean)
+                    && !is_offline_compound_topic_name(clean)
+                    && !is_generic_topic_name(clean)
+                {
+                    allowed_override.insert(clean.to_string());
+                }
+            }
+        }
+        if policy.short_note_fallback_mode != "uncategorized" {
+            allowed_override.insert("随手记".to_string());
+        }
+
+        let stream_catalog = format_stream_catalog_lines(healthy_streams, 40);
+        let shared_rules = build_shared_classification_rules(policy);
+
+        let mut all_decisions: Vec<AuditLlmDecision> = Vec::with_capacity(items.len());
+        const BATCH_SIZE: usize = 12;
+
+        let system_prompt = format!(
+            "你是极简本地笔记应用 Mote 的分类体检专家。请严格输出单个合法 JSON 对象，不要包含多余解释。\n\
+            {shared_rules}\n\n\
+            体检专属准则：\n\
+            - 【对的不动】：若当前单流分类已准确合理，直接输出 action=\"keep\"，不瞎改。\n\
+            - 【受保护标签不可删】：若笔记列出「受保护标签」（用户手动设置或强规则命中），请保持该主标签不动（action=\"keep\"）。\n\
+            - 【单流收口】：每篇笔记严格只归属 1 个最核心主瀑布流；若历史笔记遗留了多个冗余流，只保留最准确的那 1 个。\n\
+            - 【批量同主题统一命名】：若同一批里有几篇同属某明确新类别（如同一客户项目、通用会议纪要、某类工具实践），请使用一致、干净的 2~6 字流名，不要起同义分裂名。\n\
+            - 【待归类留白】：若某篇确实不属于已有流、且不确定是否值得单独建流（需要交给后续全库聚团再判断），可输出 action=\"update\" 且 topics=[]。\n\
+            - 输出固定 JSON 格式：{{\"decisions\": [{{\"id\": \"笔记ID\", \"action\": \"keep\"|\"update\", \"topics\": [\"主瀑布流名\"], \"reason\": \"15字以内简明中文理由\"}}]}}，每篇 topics 最多 1 个，必须覆盖输入中的每一篇笔记。"
+        );
+
+        let existing_set: HashSet<&str> = healthy_streams
+            .iter()
+            .map(|h| h.name.as_str())
+            .chain(pinned_streams.iter().map(String::as_str))
+            .collect();
+        let forbidden_by_id: HashMap<&str, HashSet<&str>> = items
+            .iter()
+            .filter(|it| !it.forbidden_topics.is_empty())
+            .map(|it| {
+                (
+                    it.note_id.as_str(),
+                    it.forbidden_topics.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+
+        let mut any_batch_ok = false;
+        let mut last_err: Option<MoteError> = None;
+
+        for chunk in items.chunks(BATCH_SIZE) {
+            let mut note_blocks = Vec::with_capacity(chunk.len());
+            for item in chunk {
+                let cands = if item.suggested_candidates.is_empty() {
+                    "无特别推荐".to_string()
+                } else {
+                    item.suggested_candidates.join("、")
+                };
+                let prot = if item.protected_topics.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n  受保护标签(必须保留): {:?}", item.protected_topics)
+                };
+                let forb = if item.forbidden_topics.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n  禁止流(绝不可选): {:?}", item.forbidden_topics)
+                };
+                note_blocks.push(format!(
+                    "- id: {}\n  标题: {}\n  当前分类: {:?}{}{}\n  体检疑点: {}\n  近邻候选流: {}\n  内容节选: {}",
+                    item.note_id,
+                    truncate_chars(&item.title, 40),
+                    item.current_topics,
+                    prot,
+                    forb,
+                    item.diagnostic,
+                    cands,
+                    truncate_chars(&item.excerpt, 320)
+                ));
+            }
+
+            let user_prompt = format!(
+                "当前已有健康瀑布流清单：\n{}\n\n待复核笔记（共 {} 篇）：\n{}\n\n请只返回 JSON：",
+                if stream_catalog.is_empty() {
+                    "暂无".to_string()
+                } else {
+                    stream_catalog.join("\n")
+                },
+                chunk.len(),
+                note_blocks.join("\n\n")
+            );
+
+            match self.chat_completion(&system_prompt, &user_prompt, 0.1) {
+                Ok(content) => match parse_audit_decisions_response(&content, &allowed_override) {
+                    Ok(mut parsed) => {
+                        any_batch_ok = true;
+                        for dec in &mut parsed {
+                            if let Some(forb_set) = forbidden_by_id.get(dec.note_id.as_str()) {
+                                dec.topics.retain(|t| !forb_set.contains(t.as_str()));
+                            }
+                            if !policy.auto_create_stream_enabled {
+                                dec.topics.retain(|t| {
+                                    existing_set.contains(t.as_str())
+                                        || (policy.short_note_fallback_mode != "uncategorized"
+                                            && t == "随手记")
+                                });
+                            }
+                            dec.topics.truncate(1);
+                        }
+                        all_decisions.extend(parsed);
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[mote] LLM audit review batch ({} notes) parse failed: {}",
+                            chunk.len(),
+                            err
+                        );
+                        last_err = Some(err);
+                    }
+                },
+                Err(err) => {
+                    eprintln!(
+                        "[mote] LLM audit review batch ({} notes) failed: {}",
+                        chunk.len(),
+                        err
+                    );
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        if any_batch_ok {
+            Ok(all_decisions)
+        } else {
+            Err(last_err.unwrap_or_else(|| {
+                MoteError::Llm("LLM audit review failed for all batches".to_string())
+            }))
+        }
+    }
+
+    /// 体检阶段 5：为「待归类池」中自然聚出的高纯度候选团（每个团 ≥ 2 篇）一次性审慎命名。
+    /// 允许模型对凑数杂烩团返回 `null`（驳回建流、继续留白），同时优先复用已有健康流名防止重复造流。
+    pub fn name_emerging_clusters_batch(
+        &self,
+        clusters: &[Vec<String>],
+        existing_streams: &[CandidateStreamContext],
+        policy: &ClassificationPromptPolicy,
+    ) -> Result<Vec<Option<String>>> {
+        if clusters.is_empty() || !policy.auto_create_stream_enabled {
+            return Ok(vec![None; clusters.len()]);
+        }
+        let stream_lines = format_stream_catalog_lines(existing_streams, 40);
+        let mut cluster_blocks = Vec::with_capacity(clusters.len());
+        for (i, samples) in clusters.iter().enumerate() {
+            let joined: Vec<String> = samples
+                .iter()
+                .take(6)
+                .map(|s| format!("  - {}", truncate_chars(s.trim(), 90)))
+                .collect();
+            cluster_blocks.push(format!("[候选团 {}]（共 {} 篇）\n{}", i + 1, samples.len(), joined.join("\n")));
+        }
+
+        let custom_block = if policy.custom_prompt.is_empty() {
+            String::new()
+        } else {
+            format!("\n用户额外偏好：{}", truncate_chars(&policy.custom_prompt, 240))
+        };
+
+        let system_prompt = format!(
+            "你是极简笔记应用 Mote 的新瀑布流命名专家。请严格输出单个合法 JSON 对象：{{\"names\": [\"流名或null\", ...]}}。\n\
+            规则：\n\
+            1. 输入的每个候选团都是从待归类笔记中按向量聚出的 ≥2 篇笔记；\n\
+            2. 如果某个团主题清晰一致（如多篇同一客户/具体项目，或常见通用形态），请给出 2~6 字干净简洁的中文或中英流名（无序号、无「·」拼接符）；若与已有健康流语义高度重合，请直接原样复用已有流名；通用记录形态优先统一使用「学习笔记」「灵感想法」「工具效率」「复盘思考」「会议纪要」「随手记」以避免同义分裂；\n\
+            3. 如果某个团其实只是勉强凑近的无关杂文，或全都是无意义测试随手记，请严格返回 null（不要硬凑流名）；\n\
+            4. 数组长度必须严格等于候选团数量 {}，一一对应。{}",
+            clusters.len(),
+            custom_block
+        );
+
+        let user_prompt = format!(
+            "已有健康瀑布流：\n{}\n\n待命名的候选新流团（共 {} 个）：\n{}\n\n请只返回 JSON：",
+            if stream_lines.is_empty() {
+                "暂无".to_string()
+            } else {
+                stream_lines.join("\n")
+            },
+            clusters.len(),
+            cluster_blocks.join("\n\n")
+        );
+
+        let content = self.chat_completion(&system_prompt, &user_prompt, 0.1)?;
+        parse_cluster_names_response(&content, clusters.len())
+    }
+
+    /// 分批为多个语义聚类簇生成简短清晰的高层瀑布流主题名（2~6 字）。
+    /// 自动按每批最多 12 个簇分批调用，单批失败不影响其余批次，彻底消除单次 45s 超时雪崩。
     pub fn name_clusters_batch(
+        &self,
+        clusters: &[Vec<String>],
+        existing_streams: &[String],
+    ) -> Result<Vec<Option<String>>> {
+        if clusters.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        const CHUNK_SIZE: usize = 12;
+        if clusters.len() <= CHUNK_SIZE {
+            return self.name_clusters_single_batch(clusters, existing_streams);
+        }
+
+        let mut all_names: Vec<Option<String>> = vec![None; clusters.len()];
+        let mut rolling_existing: Vec<String> = existing_streams.to_vec();
+        let mut any_ok = false;
+        let mut last_err: Option<MoteError> = None;
+
+        for (chunk_idx, chunk) in clusters.chunks(CHUNK_SIZE).enumerate() {
+            let base = chunk_idx * CHUNK_SIZE;
+            match self.name_clusters_single_batch(chunk, &rolling_existing) {
+                Ok(batch_names) => {
+                    any_ok = true;
+                    for (offset, opt_name) in batch_names.into_iter().enumerate() {
+                        if let Some(ref name) = opt_name {
+                            if !rolling_existing.iter().any(|s| s == name) {
+                                rolling_existing.push(name.clone());
+                            }
+                        }
+                        if base + offset < all_names.len() {
+                            all_names[base + offset] = opt_name;
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[mote] LLM cluster naming chunk {} failed: {}",
+                        chunk_idx, err
+                    );
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        if any_ok {
+            Ok(all_names)
+        } else {
+            Err(last_err.unwrap_or_else(|| MoteError::Llm("cluster naming failed".into())))
+        }
+    }
+
+    fn name_clusters_single_batch(
         &self,
         clusters: &[Vec<String>],
         existing_streams: &[String],
@@ -533,7 +976,7 @@ impl LlmClient {
             .map(|s| s.trim().trim_start_matches('#').trim())
             .filter(|s| !s.is_empty() && !is_placeholder_topic(s))
             .filter(|s| seen_existing.insert((*s).to_string()))
-            .take(32)
+            .take(64)
             .map(ToString::to_string)
             .collect();
 
@@ -553,12 +996,14 @@ impl LlmClient {
 
         let system_prompt = concat!(
             "你是极简本地笔记应用 Mote 的瀑布流主题命名助手。请严格输出单个合法 JSON 对象，不要包含任何多余解释。\n",
-            "任务：根据每个语义聚类簇的代表笔记标题与摘要，为每个簇起 1 个简短、自然的高层瀑布流主题名（2~6 个字，例如：会议纪要、AI项目、技术、影视、日常、读书笔记）。\n",
+            "任务：统筹审视所有语义聚类簇的代表笔记标题与摘要，为每个簇起 1 个简短、自然、语义互斥的高层话题名（2~6 个字，例如：产品需求、系统架构、客户交付、AI工程、读书笔记、财务理财、影视、日常）。\n",
             "硬性规则：\n",
-            "1. 若某个簇的语义与“已有瀑布流”中的某个主题高度一致，优先直接复用已有名称；否则起一个清晰准确的新主题名。\n",
-            "2. 严禁输出“词1 · 词2”机械关键词拼接格式。\n",
-            "3. 严禁输出纯数字、时间戳、日期、版本号或“无标题/未分类/其他/默认/自动聚类主题”等占位词。\n",
-            "4. JSON 格式固定为：{\"names\": [\"簇0主题\", \"簇1主题\", ...]}，数组长度必须严格等于输入簇数量，按索引一一对应。"
+            "1. 全局互斥、禁止近义拆簇：若多个簇本质属于同一高层话题（例如只是不同阶段或侧面），必须给它们输出**完全相同**的主题名以便系统自动合并；严禁同时输出近义词或包含关系词（例如同时出现「项目」与「实施项目」、「产品」与「产品需求」、「技术」与「技术架构」）。\n",
+            "2. 拒绝空泛的容器/归属/形态泛词：不要起「项目」「实施项目」「工作」「记录」「笔记」「文档」「资料」「汇总」等空泛名称，应提炼反映内容领域的具体高层话题名。\n",
+            "3. 若某个簇的语义与「已有瀑布流」中的某个主题高度一致，优先直接复用已有名称；否则起一个清晰准确的新主题名。\n",
+            "4. 严禁输出「词1 · 词2」机械关键词拼接格式。\n",
+            "5. 严禁输出纯数字、时间戳、日期、版本号或「无标题/未分类/其他/默认/自动聚类主题」等占位词。\n",
+            "6. JSON 格式固定为：{\"names\": [\"簇0主题\", \"簇1主题\", ...]}，数组长度必须严格等于输入簇数量，按索引一一对应。"
         );
 
         let user_prompt = format!(
@@ -574,22 +1019,6 @@ impl LlmClient {
 
         let content = self.chat_completion(system_prompt, &user_prompt, 0.2)?;
         parse_cluster_names_response(&content, clusters.len())
-    }
-
-    /// 基于检索出的 Top N 笔记（Hit 摘要上下文）生成带 `[1][2]` 引用角标的精炼中文综述
-    pub fn ask_notes(&self, question: &str, hits: &[SearchHit]) -> Result<String> {
-        let sources: Vec<(&SearchHit, &str)> = hits
-            .iter()
-            .map(|h| {
-                let text = if !h.snippet.trim().is_empty() {
-                    h.snippet.as_str()
-                } else {
-                    h.note.summary.as_str()
-                };
-                (h, text)
-            })
-            .collect();
-        self.ask_notes_with_bodies(question, &sources)
     }
 
     /// 基于检索出的 Top N 笔记及其正文节选生成带 `[1][2]` 引用角标的精炼中文综述
@@ -1696,10 +2125,27 @@ fn parse_f32_array(arr: &[Value]) -> Option<Vec<f32>> {
     Some(out)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn parse_organize_suggestion(raw: &str) -> Result<AiOrganizeSuggestion> {
-    let json_slice = extract_json_object(raw).ok_or_else(|| {
+    parse_organize_suggestion_with_allowed(raw, &HashSet::new())
+}
+
+fn parse_organize_suggestion_with_allowed(
+    raw: &str,
+    allowed_streams: &HashSet<String>,
+) -> Result<AiOrganizeSuggestion> {
+    let cleaned = strip_think_blocks(raw);
+    let json_slice = extract_json_object_matching(&cleaned, |val| {
+        val.as_object().is_some_and(|obj| {
+            obj.contains_key("title")
+                || obj.contains_key("summary")
+                || obj.contains_key("topics")
+                || obj.contains_key("tags")
+        })
+    })
+    .ok_or_else(|| {
         MoteError::Llm(format!(
-            "LLM did not return a JSON object: {}",
+            "LLM did not return a valid organize JSON object: {}",
             truncate_chars(raw, 200)
         ))
     })?;
@@ -1715,18 +2161,19 @@ fn parse_organize_suggestion(raw: &str) -> Result<AiOrganizeSuggestion> {
         .map(|s| truncate_chars(s.trim(), 120))
         .filter(|s| !s.is_empty());
 
+    // 先完整清洗并拦截占位词、泛词与含 `·` 拼接名，再由调用方完成禁止流/新建权限过滤并截断为单流 1 个
     let mut clean_topics = Vec::new();
     let mut seen_topics = BTreeSet::new();
     for t in suggestion.topics {
         let trimmed = t.trim().trim_start_matches('#').trim();
+        let is_allowed = allowed_streams.contains(trimmed);
         if !trimmed.is_empty()
             && !is_placeholder_topic(trimmed)
+            && (is_allowed
+                || (!is_generic_topic_name(trimmed) && !is_offline_compound_topic_name(trimmed)))
             && seen_topics.insert(trimmed.to_string())
         {
             clean_topics.push(trimmed.to_string());
-        }
-        if clean_topics.len() >= 2 {
-            break;
         }
     }
     suggestion.topics = clean_topics;
@@ -1747,12 +2194,111 @@ fn parse_organize_suggestion(raw: &str) -> Result<AiOrganizeSuggestion> {
     Ok(suggestion)
 }
 
-/// 字符串感知的平衡花括号 JSON 对象提取器：
-/// 正确跳过思考链或前后解释文本中的零散 `{foo}`，提取第一个可被 `serde_json` 解析为合法 JSON 对象的切片。
-fn extract_json_object(raw: &str) -> Option<&str> {
+#[derive(Debug, Deserialize)]
+struct RawAuditDecisionItem {
+    id: String,
+    #[serde(default)]
+    action: String,
+    #[serde(default)]
+    topics: Vec<String>,
+    #[serde(default)]
+    reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawAuditDecisionsEnvelope {
+    #[serde(default)]
+    decisions: Vec<RawAuditDecisionItem>,
+}
+
+fn parse_audit_decisions_response(
+    raw: &str,
+    allowed_streams: &HashSet<String>,
+) -> Result<Vec<AuditLlmDecision>> {
+    let cleaned = strip_think_blocks(raw);
+    let json_slice = extract_json_object_matching(&cleaned, |val| {
+        val.get("decisions").and_then(|v| v.as_array()).is_some()
+    })
+    .ok_or_else(|| {
+        MoteError::Llm(format!(
+            "LLM audit review did not return a JSON object with `decisions`: {}",
+            truncate_chars(raw, 200)
+        ))
+    })?;
+    let envelope: RawAuditDecisionsEnvelope = serde_json::from_str(json_slice)
+        .map_err(|e| MoteError::Llm(format!("failed to parse audit decisions JSON: {}", e)))?;
+
+    let mut out = Vec::with_capacity(envelope.decisions.len());
+    for item in envelope.decisions {
+        let id = item.id.trim().to_string();
+        if id.is_empty() {
+            continue;
+        }
+        let action_lc = item.action.trim().to_lowercase();
+        let keep_original = action_lc == "keep" || action_lc == "stay";
+        let mut clean_topics = Vec::new();
+        let mut seen = BTreeSet::new();
+        for t in item.topics {
+            let trimmed = t.trim().trim_start_matches('#').trim();
+            let is_allowed = allowed_streams.contains(trimmed);
+            if !trimmed.is_empty()
+                && !is_placeholder_topic(trimmed)
+                && (is_allowed
+                    || (!is_generic_topic_name(trimmed)
+                        && !is_offline_compound_topic_name(trimmed)))
+                && seen.insert(trimmed.to_string())
+            {
+                clean_topics.push(trimmed.to_string());
+            }
+        }
+        out.push(AuditLlmDecision {
+            note_id: id,
+            keep_original,
+            topics: clean_topics,
+            reason: truncate_chars(item.reason.trim(), 48),
+        });
+    }
+    Ok(out)
+}
+
+/// 剥离推理模型（DeepSeek-R1 / QwQ 等）输出中的 `<think>...</think>` 思考链，
+/// 避免思考过程中出现的示例 JSON 对象误截正文最终 JSON 结果。
+fn strip_think_blocks(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let lower = raw.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    while cursor < raw.len() {
+        if let Some(rel_start) = lower[cursor..].find("<think>") {
+            let abs_start = cursor + rel_start;
+            out.push_str(&raw[cursor..abs_start]);
+            let after_open = abs_start + "<think>".len();
+            if let Some(rel_end) = lower[after_open..].find("</think>") {
+                cursor = after_open + rel_end + "</think>".len();
+            } else {
+                // 未闭合的 <think> 块：忽略至末尾（若前面为空则后续回退原串）
+                break;
+            }
+        } else {
+            out.push_str(&raw[cursor..]);
+            break;
+        }
+    }
+    if out.trim().is_empty() {
+        raw.to_string()
+    } else {
+        out
+    }
+}
+
+/// 字符串感知 + Schema 感知的平衡花括号 JSON 对象提取器：
+/// 跳过思考链与前后解释文本中的零散 `{foo}` 或无关示例 `{}`，优先返回满足目标 schema `predicate` 的合法 JSON 对象。
+fn extract_json_object_matching<F>(raw: &str, predicate: F) -> Option<&str>
+where
+    F: Fn(&Value) -> bool,
+{
     let bytes = raw.as_bytes();
     let len = bytes.len();
-    let mut first_balanced: Option<&str> = None;
+    let mut first_valid: Option<&str> = None;
     let mut i = 0usize;
 
     while i < len {
@@ -1797,19 +2343,23 @@ fn extract_json_object(raw: &str) -> Option<&str> {
 
         if let Some(end) = found_end {
             let candidate = &raw[start..=end];
-            if first_balanced.is_none() {
-                first_balanced = Some(candidate);
+            if let Ok(val) = serde_json::from_str::<Value>(candidate) {
+                if predicate(&val) {
+                    return Some(candidate);
+                }
+                if first_valid.is_none() {
+                    first_valid = Some(candidate);
+                }
+                i = end + 1;
+            } else {
+                i = start + 1;
             }
-            if serde_json::from_str::<Value>(candidate).is_ok() {
-                return Some(candidate);
-            }
-            i = start + 1;
         } else {
             i = start + 1;
         }
     }
 
-    first_balanced
+    first_valid
 }
 
 fn sanitize_cluster_topic_name(raw: &str) -> Option<String> {
@@ -1818,14 +2368,25 @@ fn sanitize_cluster_topic_name(raw: &str) -> Option<String> {
         .trim_start_matches('#')
         .trim_matches(|c| matches!(c, '"' | '\'' | '「' | '」' | '《' | '》'))
         .trim();
-    if trimmed.is_empty() || trimmed == "自动聚类主题" || is_placeholder_topic(trimmed) {
+    if trimmed.is_empty()
+        || trimmed == "自动聚类主题"
+        || is_placeholder_topic(trimmed)
+        || is_offline_compound_topic_name(trimmed)
+    {
         return None;
     }
     Some(truncate_chars(trimmed, 16))
 }
 
 fn parse_cluster_names_response(raw: &str, expected_len: usize) -> Result<Vec<Option<String>>> {
-    let json_slice = extract_json_object(raw).ok_or_else(|| {
+    let cleaned = strip_think_blocks(raw);
+    let json_slice = extract_json_object_matching(&cleaned, |val| {
+        val.get("names").and_then(|v| v.as_array()).is_some()
+            || val
+                .as_object()
+                .is_some_and(|m| m.keys().any(|k| k.trim().parse::<usize>().is_ok()))
+    })
+    .ok_or_else(|| {
         MoteError::Llm(format!(
             "LLM did not return a JSON object for cluster names: {}",
             truncate_chars(raw, 200)
@@ -1877,7 +2438,7 @@ mod tests {
 
     use chrono::Local;
 
-    use crate::model::{MatchKind, NoteMeta, NoteSummary, TitleSource, TopicInfo};
+    use crate::model::{MatchKind, NoteMeta, NoteSummary, TitleSource};
 
     fn loopback_allowed() -> bool {
         let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
@@ -2003,14 +2564,14 @@ mod tests {
         let openai_chat = json!({
             "choices": [{
                 "message": {
-                    "content": "```json\n{\"title\":\"Redis 缓存架构笔记\",\"summary\":\"记录缓存穿透与过期策略设计。\",\"topics\":[\"系统架构\",\"缓存优化\",\"多余主题\"],\"tags\":[\"#Redis\",\"缓存\",\"架构\",\"高并发\",\"过期\",\"多余标签\"]}\n```"
+                    "content": "```json\n{\"title\":\"Redis 缓存架构笔记\",\"summary\":\"记录缓存穿透与过期策略设计。\",\"topics\":[\"系统架构\",\"缓存优化\",\"性能调优\",\"多余主题\"],\"tags\":[\"#Redis\",\"缓存\",\"架构\",\"高并发\",\"过期\",\"多余标签\"]}\n```"
                 }
             }]
         });
         let content = extract_chat_content(&openai_chat).unwrap();
         let suggestion = parse_organize_suggestion(&content).unwrap();
         assert_eq!(suggestion.title.as_deref(), Some("Redis 缓存架构笔记"));
-        assert_eq!(suggestion.topics, vec!["系统架构", "缓存优化"]);
+        assert!(suggestion.topics.contains(&"系统架构".to_string()));
         assert_eq!(
             suggestion.tags,
             vec!["Redis", "缓存", "架构", "高并发", "过期"]
@@ -2048,7 +2609,7 @@ mod tests {
         let mock_resp = json!({
             "choices": [{
                 "message": {
-                    "content": "```json\n{\"title\":\"Redis 缓存架构笔记\",\"summary\":\"记录缓存穿透与过期策略设计。\",\"topics\":[\"系统架构\",\"缓存优化\",\"多余主题\"],\"tags\":[\"#Redis\",\"缓存\",\"架构\"]}\n```"
+                    "content": "```json\n{\"title\":\"Redis 缓存架构笔记\",\"summary\":\"记录缓存穿透与过期策略设计。\",\"topics\":[\"系统架构\",\"缓存优化\",\"高并发\",\"多余主题\"],\"tags\":[\"#Redis\",\"缓存\",\"架构\"]}\n```"
                 }
             }]
         })
@@ -2069,6 +2630,8 @@ mod tests {
                 version: 1,
                 topics: vec![],
                 topics_locked: false,
+                topic_sources: std::collections::BTreeMap::new(),
+                note_kind: crate::model::NoteKind::Note,
                 tags: vec![],
                 summary: String::new(),
                 has_image: false,
@@ -2081,23 +2644,28 @@ mod tests {
             body: "讨论 Redis 缓存穿透与过期策略".into(),
             path: PathBuf::from("/tmp/note.md"),
         };
-        let taxonomy = TaxonomyOverview {
-            active_topics: vec![TopicInfo {
-                name: "系统架构".into(),
-                note_count: 5,
-                last_updated: Some(now),
-                active: true,
-            }],
-            archived_topics: vec![],
-            top_tags: vec![],
-            total_notes: 5,
-            uncategorized_count: 0,
-            correction_count: 0,
-        };
+        let candidates = vec![CandidateStreamContext {
+            name: "系统架构".into(),
+            note_count: 5,
+            pinned: false,
+            sample_titles: Vec::new(),
+            description: None,
+        }];
 
-        let suggestion = client.organize_note(&note, &taxonomy, &[]).unwrap();
+        let suggestion = client
+            .organize_note_with_recalled_context(
+                &note,
+                "",
+                &candidates,
+                &[],
+                &[],
+                &ClassificationPromptPolicy::default(),
+                &[],
+            )
+            .unwrap();
         assert_eq!(suggestion.title.as_deref(), Some("Redis 缓存架构笔记"));
-        assert_eq!(suggestion.topics, vec!["系统架构", "缓存优化"]);
+        // 单流极简原则：严格截断为 1 个最核心主瀑布流
+        assert_eq!(suggestion.topics, vec!["系统架构"]);
         assert_eq!(suggestion.tags, vec!["Redis", "缓存", "架构"]);
     }
 
@@ -2130,6 +2698,7 @@ mod tests {
                 version: 1,
                 topics: vec!["架构".into()],
                 topics_locked: false,
+                note_kind: crate::model::NoteKind::Note,
                 tags: vec!["FTS5".into()],
                 has_image: false,
                 has_code: false,
@@ -2142,9 +2711,13 @@ mod tests {
             match_line: Some(1),
             score: 1.0,
             match_kind: MatchKind::Hybrid,
+            soft_matched: false,
         };
 
-        let answer = client.ask_notes("Mote 怎么实现搜索？", &[hit]).unwrap();
+        let body_text = hit.snippet.clone();
+        let answer = client
+            .ask_notes_with_bodies("Mote 怎么实现搜索？", &[(&hit, body_text.as_str())])
+            .unwrap();
         assert!(answer.contains("[1]"));
         assert!(answer.contains("FTS5"));
     }
@@ -2551,5 +3124,30 @@ mod tests {
         );
         assert!(err.is_err());
         assert!(err.unwrap_err().to_string().contains("max size limit"));
+    }
+
+    #[test]
+    fn parse_organize_and_audit_strip_think_json_and_reject_compound_and_generic_topics() {
+        // 1. <think> 中包含合法示例 JSON 对象，不能误截正文结果
+        let with_think_json = concat!(
+            "<think>先确认 schema 示例 {\"foo\": \"bar\", \"action\": \"keep\"}，然后推理。</think>\n",
+            "```json\n",
+            "{\"title\":\"远邦销售流程重构\",\"summary\":\"梳理远邦销售流程\",\"topics\":[\"项目\",\"远邦 · 销售\",\"工作记录\",\"远邦\"],\"tags\":[\"重构\"]}\n",
+            "```"
+        );
+        let suggestion = parse_organize_suggestion(with_think_json).unwrap();
+        assert_eq!(suggestion.title.as_deref(), Some("远邦销售流程重构"));
+        // 泛词「项目」「工作记录」与拼接名「远邦 · 销售」均被拦截，仅保留干净流名「远邦」
+        assert_eq!(suggestion.topics, vec!["远邦"]);
+
+        // 2. audit 响应中 <think> 含无关 JSON 时，必须命中包含 decisions 数组的真实 JSON
+        let audit_raw = concat!(
+            "<think>示例格式 {\"id\":\"demo\",\"action\":\"keep\"}</think>\n",
+            "{\"decisions\":[{\"id\":\"n1\",\"action\":\"update\",\"topics\":[\"A · B\",\"深圳远邦\"],\"reason\":\"归入项目流\"}]}"
+        );
+        let decisions = parse_audit_decisions_response(audit_raw, &HashSet::new()).unwrap();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].note_id, "n1");
+        assert_eq!(decisions[0].topics, vec!["深圳远邦"]);
     }
 }

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { RefreshCw } from "lucide-react";
+import { ShieldCheck } from "lucide-react";
 import { useMoteStore } from "@/store/useMoteStore";
 import { useI18n } from "@/i18n";
 import { isImeComposing } from "@/lib/ime";
@@ -10,6 +10,7 @@ import {
   SettingsSection,
   type CommitConfigPatch,
 } from "./SettingsShared";
+import { ClassificationRulesSection } from "./ClassificationRulesSection";
 
 interface VaultTabProps {
   config: GlobalConfig;
@@ -19,8 +20,8 @@ interface VaultTabProps {
 
 export function VaultTab({ config, eco, commitPatch }: VaultTabProps) {
   const { t } = useI18n();
-  const reclustering = useMoteStore((s) => s.reclustering);
-  const triggerRecluster = useMoteStore((s) => s.triggerRecluster);
+  const auditing = useMoteStore((s) => s.auditing);
+  const startClassificationAudit = useMoteStore((s) => s.startClassificationAudit);
 
   const [vaultPath, setVaultPath] = useState(config.vault_path);
   const [trashDays, setTrashDays] = useState(String(config.trash_retention_days));
@@ -206,28 +207,26 @@ export function VaultTab({ config, eco, commitPatch }: VaultTabProps) {
           </SettingRow>
 
           <SettingRow
-            label={t("settings.ai.reclusterTitle")}
-            hint={t("settings.ai.reclusterDesc")}
+            label={t("audit.settingTitle")}
+            hint={t("audit.settingDesc")}
             stackOnSmall
           >
             <button
               type="button"
-              disabled={reclustering}
-              onClick={() => void triggerRecluster()}
+              disabled={auditing}
+              onClick={() => void startClassificationAudit()}
               className="flex shrink-0 items-center gap-1.5 rounded-lg bg-[var(--mote-accent)] px-3 py-1.5 text-[12px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-60"
             >
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${reclustering ? "animate-spin" : ""}`}
-              />
+              <ShieldCheck className="h-3.5 w-3.5" />
               <span>
-                {reclustering
-                  ? t("settings.ai.reclustering")
-                  : t("settings.ai.reclusterNow")}
+                {auditing ? t("audit.auditingShort") : t("audit.startNow")}
               </span>
             </button>
           </SettingRow>
         </SettingListCard>
       </SettingsSection>
+
+      <ClassificationRulesSection config={config} commitPatch={commitPatch} />
     </div>
   );
 }

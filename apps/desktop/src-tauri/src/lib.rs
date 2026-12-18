@@ -40,18 +40,21 @@ pub fn graceful_shutdown(app: &AppHandle) {
     if let Some(stop_res) = state.recording.stop_if_active() {
         match stop_res {
             Ok((note_id, rec_meta, _segments)) => {
-                if let Ok(rt) = state.runtime.lock() {
-                    if let Err(err) = rt.vault.attach_recording(&note_id, rec_meta) {
-                        eprintln!(
-                            "[mote-desktop] 退出前挂载录音至笔记 {} 失败: {}",
-                            note_id, err
-                        );
-                    } else {
-                        eprintln!(
-                            "[mote-desktop] 退出前已优雅保存并挂载录音至笔记 {}",
-                            note_id
-                        );
-                    }
+                // 退出前即使 runtime 锁曾 poisoned 也必须恢复内部句柄完成挂载，绝不丢失会议录音
+                let rt = state
+                    .runtime
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Err(err) = rt.vault.attach_recording(&note_id, rec_meta) {
+                    eprintln!(
+                        "[mote-desktop] 退出前挂载录音至笔记 {} 失败: {}",
+                        note_id, err
+                    );
+                } else {
+                    eprintln!(
+                        "[mote-desktop] 退出前已优雅保存并挂载录音至笔记 {}",
+                        note_id
+                    );
                 }
             }
             Err(err) => {
@@ -206,7 +209,6 @@ pub fn run() {
             commands::update_pinned_streams,
             commands::delete_stream,
             commands::rename_stream,
-            commands::list_trash,
             commands::get_note,
             commands::get_trashed_note,
             commands::reveal_note_in_finder,
@@ -215,10 +217,17 @@ pub fn run() {
             commands::organize_note,
             commands::ai_organize_note,
             commands::search_notes,
+            commands::parse_natural_query,
             commands::ask_notes,
             commands::related_notes,
             commands::list_taxonomy,
-            commands::recluster_topics,
+            commands::get_stream_explorer,
+            commands::audit_classification,
+            commands::apply_classification_audit,
+            commands::undo_classification_audit,
+            commands::get_classification_rules,
+            commands::save_classification_rules,
+            commands::mark_stream_source,
             commands::trash_note,
             commands::restore_note,
             commands::purge_note,
@@ -236,7 +245,6 @@ pub fn run() {
             commands::test_llm_connection,
             commands::fetch_llm_models,
             commands::hide_quick_capture,
-            commands::open_main_and_select,
             commands::get_asr_model_status,
             commands::download_asr_model,
             commands::delete_asr_model,

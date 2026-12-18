@@ -319,6 +319,8 @@ fn benchmark_10k_notes_end_to_end() {
             version: 1,
             topics: initial_topics,
             topics_locked: is_locked,
+            topic_sources: std::collections::BTreeMap::new(),
+            note_kind: mote_core::NoteKind::Note,
             tags: analysis.inline_tags,
             summary: analysis.auto_summary,
             has_image: analysis.has_image,
@@ -350,6 +352,7 @@ fn benchmark_10k_notes_end_to_end() {
                 domain_zh, domain_desc, domain_en, i
             ),
             topics: vec![domain_zh.to_string()],
+            removed_topics: Vec::new(),
             recorded_at: Local::now(),
         });
     }
@@ -374,28 +377,25 @@ fn benchmark_10k_notes_end_to_end() {
     );
 
     // ------------------------------------------------------------------
-    // a) 一键无损重洗 recluster_topics（10,000 篇）
+    // a) 5 阶段分类体检 audit_classification（10,000 篇，纯只读分析）
     // ------------------------------------------------------------------
-    let t_recluster = Instant::now();
+    let t_audit = Instant::now();
     let mut progress_stages: Vec<String> = Vec::new();
-    let recluster_report = vault
-        .recluster_topics_with_progress(&[], |p| {
+    let audit_cfg = mote_core::GlobalConfig::default();
+    let audit_report = vault
+        .audit_classification_with_progress(&audit_cfg, |p| {
             if progress_stages.last().map(|s| s.as_str()) != Some(p.stage.as_str()) {
                 progress_stages.push(p.stage);
             }
         })
-        .expect("recluster 10k notes");
-    let recluster_ms = t_recluster.elapsed().as_secs_f64() * 1000.0;
+        .expect("audit 10k notes");
+    let audit_ms = t_audit.elapsed().as_secs_f64() * 1000.0;
 
-    assert_eq!(recluster_report.scanned_notes, TOTAL_NOTES);
-    assert_eq!(recluster_report.skipped_locked_notes, LOCKED_NOTES);
-    assert!(
-        recluster_report.updated_notes > 0,
-        "recluster should update unlocked notes"
-    );
+    assert_eq!(audit_report.summary.total_notes, TOTAL_NOTES);
+    assert_eq!(audit_report.summary.locked_count, LOCKED_NOTES);
     assert!(
         progress_stages.iter().any(|s| s == "done"),
-        "recluster progress should emit done stage"
+        "audit progress should emit done stage"
     );
 
     // 验证 300 篇锁定笔记 100% 未被修改（抽检磁盘 + 全量查索引）
@@ -426,7 +426,6 @@ fn benchmark_10k_notes_end_to_end() {
         assert!(on_disk.meta.topics_locked);
     }
 
-    // 校验重洗产出的顶层主题数在 15..=50 合理区间
     let taxonomy = vault.list_taxonomy().expect("list taxonomy");
     let auto_topics: HashSet<String> = taxonomy
         .active_topics
@@ -437,19 +436,16 @@ fn benchmark_10k_notes_end_to_end() {
         .collect();
     let top_topic_count = auto_topics.len();
     println!(
-        "[a] recluster_topics (10k): {:.1} ms | scanned={} updated={} skipped_locked={} | auto_topics={} (target 15..=50) | stages={:?}",
-        recluster_ms,
-        recluster_report.scanned_notes,
-        recluster_report.updated_notes,
-        recluster_report.skipped_locked_notes,
+        "[a] audit_classification (10k): {:.1} ms | total={} locked={} kept={} changes={} | topics={} | stages={:?}",
+        audit_ms,
+        audit_report.summary.total_notes,
+        audit_report.summary.locked_count,
+        audit_report.summary.kept_count,
+        audit_report.changes.len(),
         top_topic_count,
         progress_stages
     );
-    assert!(
-        (15..=50).contains(&top_topic_count),
-        "expected 15..=50 auto-clustered top-level topics, got {}",
-        top_topic_count
-    );
+    assert!(top_topic_count > 0, "expected non-empty topics");
 
     // 选一个有足够多笔记的自动主题用于后续过滤测试
     let hottest_topic = taxonomy

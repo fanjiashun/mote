@@ -10,49 +10,76 @@ use std::time::SystemTime;
 use base64::Engine as _;
 use chrono::{DateTime, Duration, Local};
 use rand::Rng;
+use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 use crate::config::GlobalConfig;
-use crate::embedder::{Embedder, LocalLexicalEmbedder};
+use crate::embedder::{cosine_similarity, dot_product, l2_normalize, Embedder, LocalLexicalEmbedder};
 use crate::error::{MoteError, Result};
 use crate::frontmatter::{
     fallback_meta_from_raw, generate_note_id, parse_note_file, serialize_note_file,
-    try_rewrite_topics_and_version_fast, validate_note_id,
+    validate_note_id,
+};
+use crate::import::{
+    extract_dir_clues, extract_file_timestamps, rewrite_embedded_assets, scan_source_dir,
 };
 use crate::index::{
-    build_embed_text, new_shared_vector_cache, IndexDb, PreTokenizedBatchItem, SharedVectorCache,
+    build_embed_text, new_shared_vector_cache, AuditNoteRow, IndexDb, NoteTopicBatchUpdate,
+    PreTokenizedBatchItem, SharedVectorCache,
 };
-use crate::llm::LlmClient;
+use crate::llm::{
+    AuditLlmReviewItem, CandidateStreamContext, ClassificationPromptPolicy, LlmClient,
+};
 use crate::local_asr::{format_transcript_markdown, parse_transcript_markdown};
 use crate::local_embed::LocalModelManager;
 use crate::model::{
-    AskCitation, AskNotesResponse, CreateNoteInput, GcReport, ImportReport, ListNotesFilter, Note,
-    NoteMeta, NoteSummary, OrganizeNoteInput, ReclusterMapping, ReclusterProgress, ReclusterReport,
-    RecordingMeta, RelatedNote, RelatedNotesResult, SavedAttachment, SearchHit, SearchMode,
-    SearchQuery, StreamCard, StreamPage, StreamQuery, TaxonomyOverview, TaxonomyStore,
-    TimelineMonth, TitleSource, TranscriptSegment,
+    effective_topic_source, ApplyAuditNoteChange, ApplyAuditResult, AskCitation, AskNotesResponse,
+    AuditChangeKind, ClassificationAuditProgress, ClassificationAuditReport,
+    ClassificationAuditSummary, ClassificationRules, CreateNoteInput, GcReport, ImportOptions,
+    ImportReport, ListNotesFilter, MarkStreamSourceResult, Note, NoteClassificationChange,
+    NoteKind, NoteMeta, NoteSummary, OrganizeNoteInput, RecordingMeta, RelatedNote,
+    RelatedNotesResult, SavedAttachment, SearchHit, SearchMode, SearchQuery, StreamCard,
+    StreamExplorerData, StreamMergeProposal, StreamPage, StreamQuery, TaxonomyOverview,
+    TaxonomyStore, TimelineMonth, TitleSource, TopicCorrection, TopicKeywordRule, TopicSource,
+    TranscriptSegment, UndoAuditResult,
 };
 use crate::organize::{
-    analyze_body, auto_cluster_vectors, infer_topics_with_cached_vectors,
-    is_meaningful_topic_token, is_placeholder_topic, load_taxonomy_store,
-    name_cluster_from_samples, normalize_topics, record_user_correction, save_taxonomy_store,
-    strip_non_semantic_markup, truncate_chars, BodyAnalysis,
+    analyze_body, apply_keyword_rules, canonical_topic_key, contains_term_smart,
+    extract_stream_core_entity, infer_note_kind, infer_topics_with_cached_vectors_v2,
+    is_generic_topic_name, is_meaningful_topic_token, is_offline_compound_topic_name,
+    is_placeholder_topic, is_short_casual_note, load_taxonomy_store, normalize_topics,
+    record_user_correction, record_user_correction_with_removed, resolve_topic_alias,
+    save_taxonomy_store, strip_leading_sort_prefix, strip_non_semantic_markup, truncate_chars,
+    BodyAnalysis,
 };
+use crate::query_parser::{parse_natural_query as parse_natural_query_core, ParsedNaturalQuery};
 use crate::storage::{
     extract_referenced_assets, save_conflict_copy, sha256_hex, sync_dir, write_atomic,
-    write_atomic_fast, write_atomic_fast_in_existing_dir,
+    write_atomic_fast,
 };
 use crate::tokenizer::{tokenize_for_index, tokenize_vec};
 use crate::watcher::SUPPRESSED_DELETED_SENTINEL;
 
 /// 进程级 64 桶分段笔记写锁：
-/// - 保护同一进程内不同线程/多个 Vault 实例对同一篇笔记的读-改-写闭环，杜绝乐观锁 TOCTOU 失效与重洗覆盖用户编辑；
+/// - 保护同一进程内不同线程/多个 Vault 实例对同一篇笔记的读-改-写闭环，杜绝乐观锁 TOCTOU 失效与并发覆盖用户编辑；
 /// - 固定 64 桶零内存泄漏，双笔记操作按桶序加锁彻底避免死锁。
 const NOTE_LOCK_STRIPES: usize = 64;
 static NOTE_WRITE_LOCKS: OnceLock<Vec<Mutex<()>>> = OnceLock::new();
 
+/// 进程级 16 桶分段 `taxonomy.json` 写锁：
+/// - 保护同一进程内多个独立 `Vault` 实例并发修改 `taxonomy.json`（纠偏/负样本/关键词规则/别名/流说明），
+///   彻底杜绝 Read-Modify-Write 丢失更新；
+/// - 严格遵循锁序约束：若与 `NOTE_WRITE_LOCKS` 同持，永远先锁 note 再锁 taxonomy，绝不反序嵌套。
+const TAXONOMY_LOCK_STRIPES: usize = 16;
+static TAXONOMY_WRITE_LOCKS: OnceLock<Vec<Mutex<()>>> = OnceLock::new();
+
 fn note_write_locks() -> &'static [Mutex<()>] {
     NOTE_WRITE_LOCKS.get_or_init(|| (0..NOTE_LOCK_STRIPES).map(|_| Mutex::new(())).collect())
+}
+
+fn taxonomy_write_locks() -> &'static [Mutex<()>] {
+    TAXONOMY_WRITE_LOCKS
+        .get_or_init(|| (0..TAXONOMY_LOCK_STRIPES).map(|_| Mutex::new(())).collect())
 }
 
 fn note_lock_bucket(canon_root: &Path, note_id: &str) -> usize {
@@ -60,6 +87,12 @@ fn note_lock_bucket(canon_root: &Path, note_id: &str) -> usize {
     canon_root.hash(&mut h);
     note_id.hash(&mut h);
     (h.finish() as usize) % NOTE_LOCK_STRIPES
+}
+
+fn taxonomy_lock_bucket(canon_root: &Path) -> usize {
+    let mut h = DefaultHasher::new();
+    canon_root.hash(&mut h);
+    (h.finish() as usize) % TAXONOMY_LOCK_STRIPES
 }
 
 struct TaxonomyCacheEntry {
@@ -72,13 +105,43 @@ struct TaxonomyCacheEntry {
 struct CorrVecsCacheEntry {
     model_id: String,
     taxonomy_gen: u64,
-    vecs: Arc<Vec<(Vec<String>, Vec<f32>)>>,
+    vecs: Arc<Vec<(Vec<String>, Vec<String>, Vec<f32>)>>,
 }
 
 struct StreamVecsCacheEntry {
     model_id: String,
     keys: Vec<String>,
     vecs: Arc<Vec<(String, Vec<f32>)>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AuditUndoEntry {
+    note_id: String,
+    old_topics: Vec<String>,
+    applied_topics: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    old_topic_sources: BTreeMap<String, TopicSource>,
+    #[serde(default)]
+    old_topics_locked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AuditUndoSnapshot {
+    audit_id: String,
+    applied_at: DateTime<Local>,
+    entries: Vec<AuditUndoEntry>,
+    /// 合并/规范化前的别名表快照，用于一键完整撤销
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    old_aliases: Option<BTreeMap<String, String>>,
+    /// 合并/规范化前的流说明快照
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    old_stream_descriptions: Option<BTreeMap<String, String>>,
+    /// 合并/规范化前的关键词规则快照
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    old_keyword_rules: Option<Vec<TopicKeywordRule>>,
+    /// 合并/规范化前的置顶流列表快照，用于撤销时同步恢复 `GlobalConfig.pinned_streams`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    old_pinned_streams: Option<Vec<String>>,
 }
 
 pub struct Vault {
@@ -91,6 +154,7 @@ pub struct Vault {
     vector_cache: SharedVectorCache,
     active_topic_days: u32,
     pinned_streams: Vec<String>,
+    auto_organize_enabled: bool,
     suppressed_watcher_hashes: Option<Arc<Mutex<HashMap<PathBuf, String>>>>,
     taxonomy_cache: Mutex<Option<TaxonomyCacheEntry>>,
     corr_vecs_cache: Mutex<Option<CorrVecsCacheEntry>>,
@@ -157,6 +221,7 @@ impl Vault {
             vector_cache,
             active_topic_days: active_topic_days.max(1),
             pinned_streams,
+            auto_organize_enabled: true,
             suppressed_watcher_hashes: None,
             taxonomy_cache: Mutex::new(None),
             corr_vecs_cache: Mutex::new(None),
@@ -167,12 +232,18 @@ impl Vault {
     pub fn open_with_config(cfg: &GlobalConfig) -> Result<Self> {
         let manager = LocalModelManager::from_config(cfg);
         let embedder = manager.build_shared_embedder(cfg);
-        Self::open_with_shared_embedder(
+        let mut vault = Self::open_with_shared_embedder(
             &cfg.vault_path,
             embedder,
             cfg.active_topic_days.max(1),
             cfg.pinned_streams.clone(),
-        )
+        )?;
+        vault.auto_organize_enabled = cfg.auto_organize_enabled;
+        Ok(vault)
+    }
+
+    pub fn set_auto_organize_enabled(&mut self, enabled: bool) {
+        self.auto_organize_enabled = enabled;
     }
 
     fn lock_note(&self, note_id: &str) -> MutexGuard<'static, ()> {
@@ -204,6 +275,27 @@ impl Vault {
                 .unwrap_or_else(|e| e.into_inner());
             (g1, Some(g2))
         }
+    }
+
+    fn lock_taxonomy(&self) -> MutexGuard<'static, ()> {
+        let idx = taxonomy_lock_bucket(&self.canon_root);
+        taxonomy_write_locks()[idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 进程级串行读-改-写 `taxonomy.json`：防止多 Vault 实例并发写入导致丢更新
+    fn update_taxonomy<R, F>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&mut TaxonomyStore) -> Result<(bool, R)>,
+    {
+        let _guard = self.lock_taxonomy();
+        let mut store = self.load_taxonomy_cached()?;
+        let (dirty, res) = f(&mut store)?;
+        if dirty {
+            self.save_taxonomy_cached(&store)?;
+        }
+        Ok(res)
     }
 
     /// 带 mtime + len 校验的 `taxonomy.json` 内存缓存读取，避免每次新建/编辑重复读盘解析
@@ -341,13 +433,14 @@ impl Vault {
                 .map(|s| (s, Vec::new()))
                 .collect();
             let empty_centroids = HashMap::new();
-            return infer_topics_with_cached_vectors(
+            return infer_topics_with_cached_vectors_v2(
                 title,
                 body,
                 analysis,
                 taxonomy,
                 self.embedder.is_dense_semantic(),
                 self.embedder.topic_infer_threshold(),
+                None,
                 None,
                 &[],
                 &stream_vecs,
@@ -359,6 +452,9 @@ impl Vault {
             .index
             .load_topic_centroids_arc(self.embedder.as_ref())
             .unwrap_or_else(|_| Arc::new(HashMap::new()));
+        let calibration = self
+            .index
+            .estimate_similarity_calibration(self.embedder.as_ref());
 
         let taxonomy_gen = self
             .taxonomy_cache
@@ -369,8 +465,8 @@ impl Vault {
             .unwrap_or(0);
         let model_id = self.embedder.model_id();
 
-        // 零重复 SHA-256 与向量深拷贝：当 taxonomy.json 代次与 model_id 未变时直接复用 Arc 纠偏向量缓存
-        let correction_vecs_arc: Arc<Vec<(Vec<String>, Vec<f32>)>> = {
+        // 零重复 SHA-256 与向量深拷贝：当 taxonomy.json 代次与 model_id 未变时直接复用 Arc 纠偏向量缓存（含正/负流）
+        let correction_vecs_arc: Arc<Vec<(Vec<String>, Vec<String>, Vec<f32>)>> = {
             let cached = {
                 let guard = self.corr_vecs_cache.lock().unwrap_or_else(|e| e.into_inner());
                 guard
@@ -401,7 +497,9 @@ impl Vault {
                         .iter()
                         .filter_map(|c| {
                             let key = format!("corr:{}", c.note_id);
-                            corr_map.get(&key).map(|v| (c.topics.clone(), v.clone()))
+                            corr_map.get(&key).map(|v| {
+                                (c.topics.clone(), c.removed_topics.clone(), v.clone())
+                            })
                         })
                         .collect::<Vec<_>>(),
                 );
@@ -463,13 +561,14 @@ impl Vault {
             }
         };
 
-        infer_topics_with_cached_vectors(
+        infer_topics_with_cached_vectors_v2(
             title,
             body,
             analysis,
             taxonomy,
             self.embedder.is_dense_semantic(),
             self.embedder.topic_infer_threshold(),
+            Some(calibration.assign_threshold),
             note_vec,
             correction_vecs_arc.as_slice(),
             stream_vecs_arc.as_slice(),
@@ -542,8 +641,62 @@ impl Vault {
         self.root.join(".mote")
     }
 
+    /// 统一的本地单流推断（严格单流上限 1 + 确定性关键词规则 + 笔记级负样本过滤）
+    #[allow(clippy::too_many_arguments)]
+    fn infer_single_topic_local(
+        &self,
+        note_id: Option<&str>,
+        title: &str,
+        body: &str,
+        transcript: &str,
+        analysis: &BodyAnalysis,
+        taxonomy: &TaxonomyStore,
+        extra_streams: &[String],
+        note_vec: Option<&[f32]>,
+    ) -> Vec<String> {
+        let lower = format!("{}\n{}\n{}", title, body, transcript).to_lowercase();
+        let (kw_inc, kw_exc) = apply_keyword_rules(&lower, &taxonomy.keyword_rules, 1);
+
+        let mut forbidden: HashSet<String> = note_id
+            .and_then(|id| taxonomy.note_rejected_topics.get(id))
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        for ex in kw_exc {
+            forbidden.insert(ex);
+        }
+
+        // 1. 确定性关键词 Include 规则优先（排除负样本与 Exclude）
+        for raw_k in kw_inc {
+            let norm_k = resolve_topic_alias(&raw_k, taxonomy).to_string();
+            if !norm_k.is_empty() && !forbidden.contains(&norm_k) {
+                return vec![norm_k];
+            }
+        }
+
+        // 2. 本地向量/纠偏原型推断，过滤负样本后严格截断为单流
+        let mut inferred = self.infer_topics_fast(
+            title,
+            body,
+            analysis,
+            taxonomy,
+            extra_streams,
+            note_vec,
+        );
+        inferred.retain(|t| !forbidden.contains(t));
+        inferred.truncate(1);
+        inferred
+    }
+
     pub fn taxonomy_path(&self) -> PathBuf {
         self.meta_dir().join("taxonomy.json")
+    }
+
+    /// 将自然语言查询拆解为结构化意图（读取去重瀑布流索引，单流收敛）
+    pub fn parse_natural_query(&self, raw: &str) -> Result<ParsedNaturalQuery> {
+        let known_topics = self.index.list_distinct_topics().unwrap_or_default();
+        Ok(parse_natural_query_core(raw, Local::now(), &known_topics))
     }
 
     pub fn conflicts_dir(&self) -> PathBuf {
@@ -595,7 +748,7 @@ impl Vault {
         }
 
         let analysis = analyze_body(&input.body);
-        let mut taxonomy = self.load_taxonomy_cached()?;
+        let taxonomy = self.load_taxonomy_cached()?;
 
         let (title, title_source) = match input.title.as_deref().map(str::trim) {
             Some(t) if !t.is_empty() => (t.to_string(), TitleSource::User),
@@ -612,6 +765,8 @@ impl Vault {
             }
         }
         let tags: Vec<String> = tag_set.into_iter().collect();
+
+        let note_kind = infer_note_kind(&title, &input.body, &analysis, false);
 
         let skip_embedding = allow_async_remote && self.embedder.is_remote();
 
@@ -635,27 +790,50 @@ impl Vault {
             }
         };
 
-        let (topics, topics_locked) = match input.topics {
+        let (topics, topics_locked, topic_sources) = match input.topics {
             Some(ts) if !ts.is_empty() => {
-                let normalized = normalize_topics(&ts, &taxonomy);
+                // 单流极简原则：每篇笔记最多归属 1 个主瀑布流
+                let mut normalized = normalize_topics(&ts, &taxonomy);
+                normalized.truncate(1);
                 let locked = input.lock_topics && !normalized.is_empty();
-                if locked {
-                    record_user_correction(&mut taxonomy, &id, &title, &input.body, &normalized);
-                    self.save_taxonomy_cached(&taxonomy)?;
+                // 仅在新建时正文已有足够实质内容（>= 16 非空白字符）时才记入纠偏样本，
+                // 避免在流视图内刚建空白/一句话草稿就挤占污染 200 条纠偏记忆。
+                let body_chars = input.body.chars().filter(|c| !c.is_whitespace()).count();
+                if locked && body_chars >= 16 {
+                    self.update_taxonomy(|tax| {
+                        record_user_correction(tax, &id, &title, &input.body, &normalized);
+                        Ok((true, ()))
+                    })?;
                 }
-                (normalized, locked)
+                let src = if locked {
+                    TopicSource::Manual
+                } else {
+                    TopicSource::Ai
+                };
+                let mut srcs = BTreeMap::new();
+                for t in &normalized {
+                    srcs.insert(t.clone(), src);
+                }
+                (normalized, locked, srcs)
             }
-            _ => (
-                self.infer_topics_fast(
+            _ if !self.auto_organize_enabled => (Vec::new(), false, BTreeMap::new()),
+            _ => {
+                let inferred = self.infer_single_topic_local(
+                    None,
                     &title,
                     &input.body,
+                    "",
                     &analysis,
                     &taxonomy,
                     &[],
                     note_vec.as_deref(),
-                ),
-                false,
-            ),
+                );
+                let mut srcs = BTreeMap::new();
+                for t in &inferred {
+                    srcs.insert(t.clone(), TopicSource::Ai);
+                }
+                (inferred, false, srcs)
+            }
         };
 
         let summary = match input.summary.as_deref().map(str::trim) {
@@ -673,6 +851,8 @@ impl Vault {
             version: 1,
             topics,
             topics_locked,
+            topic_sources,
+            note_kind,
             tags,
             summary,
             has_image: analysis.has_image,
@@ -729,12 +909,14 @@ impl Vault {
             Local::now(),
         )?;
 
-        if !note.meta.topics_locked && note.meta.topics.is_empty() {
+        if self.auto_organize_enabled && !note.meta.topics_locked && note.meta.topics.is_empty() {
             let taxonomy = self.load_taxonomy_cached()?;
             let analysis = analyze_body(&note.body);
-            let inferred = self.infer_topics_fast(
+            let inferred = self.infer_single_topic_local(
+                Some(&note.meta.id),
                 &note.meta.title,
                 &note.body,
+                &transcript_text,
                 &analysis,
                 &taxonomy,
                 &[],
@@ -745,19 +927,38 @@ impl Vault {
                 let _lock = self.lock_note(note_id);
                 let mut latest = self.get_note(note_id)?;
                 if !latest.meta.topics_locked && latest.meta.topics.is_empty() {
-                    latest.meta.topics = inferred;
-                    latest.meta.version += 1;
-                    let serialized = serialize_note_file(&latest.meta, &latest.body)?;
-                    let hash = sha256_hex(&serialized);
-                    write_atomic(&latest.path, serialized.as_bytes())?;
-                    self.register_suppressed_hash(&latest.path, &hash);
-                    self.index.update_notes_topics_batch(&[(
-                        latest.meta.id.clone(),
-                        latest.meta.topics.clone(),
-                        latest.meta.topics_locked,
-                        latest.meta.version,
-                        hash,
-                    )])?;
+                    let latest_tax = self.load_taxonomy_cached()?;
+                    let rejected: HashSet<&str> = latest_tax
+                        .note_rejected_topics
+                        .get(&latest.meta.id)
+                        .map(|v| v.iter().map(String::as_str).collect())
+                        .unwrap_or_default();
+                    let filtered: Vec<String> = inferred
+                        .into_iter()
+                        .filter(|t| !rejected.contains(t.as_str()))
+                        .take(1)
+                        .collect();
+                    if !filtered.is_empty() {
+                        let mut srcs = BTreeMap::new();
+                        for t in &filtered {
+                            srcs.insert(t.clone(), TopicSource::Ai);
+                        }
+                        latest.meta.topics = filtered;
+                        latest.meta.topic_sources = srcs;
+                        latest.meta.version += 1;
+                        let serialized = serialize_note_file(&latest.meta, &latest.body)?;
+                        let hash = sha256_hex(&serialized);
+                        write_atomic(&latest.path, serialized.as_bytes())?;
+                        self.register_suppressed_hash(&latest.path, &hash);
+                        self.index.update_notes_topics_batch(&[NoteTopicBatchUpdate {
+                            id: latest.meta.id.clone(),
+                            topics: latest.meta.topics.clone(),
+                            topic_sources: latest.meta.topic_sources.clone(),
+                            topics_locked: latest.meta.topics_locked,
+                            version: latest.meta.version,
+                            content_hash: hash,
+                        }])?;
+                    }
                 }
             }
         }
@@ -795,6 +996,7 @@ impl Vault {
             None => {
                 let analysis = analyze_body(&body);
                 let mut m = fallback_meta_from_raw(fallback_id.to_string(), &body, Local::now());
+                m.note_kind = infer_note_kind(&analysis.auto_title, &body, &analysis, false);
                 m.title = analysis.auto_title;
                 m.summary = analysis.auto_summary;
                 m.tags = analysis.inline_tags;
@@ -836,10 +1038,8 @@ impl Vault {
             }
         }
 
-        let old_inline_tags: HashSet<String> = analyze_body(&note.body)
-            .inline_tags
-            .into_iter()
-            .collect();
+        let old_analysis = analyze_body(&note.body);
+        let old_inline_tags: HashSet<String> = old_analysis.inline_tags.into_iter().collect();
         let analysis = analyze_body(&new_body);
         let new_inline_set: HashSet<String> = analysis.inline_tags.iter().cloned().collect();
 
@@ -862,6 +1062,8 @@ impl Vault {
         note.meta.has_todo = analysis.has_todo;
         note.meta.has_link = analysis.has_link;
         note.meta.has_audio = !note.meta.recordings.is_empty();
+        note.meta.note_kind =
+            infer_note_kind(&note.meta.title, &new_body, &analysis, note.meta.has_audio);
 
         // 同步正文 #tag：移除正文里已删掉的旧 inline #tag，保留手工/AI 标签并合并新出现的 #tag
         let mut tags: BTreeSet<String> = note
@@ -876,9 +1078,13 @@ impl Vault {
         }
         note.meta.tags = tags.into_iter().collect();
 
-        // 若未锁死且尚无主题，先算 1 次向量一算两用尝试轻量归类
         let transcript_text = self.collect_note_transcript_text(&note.meta);
-        let precomputed_vec = if !note.meta.topics_locked && note.meta.topics.is_empty() {
+
+        // 若开启自动归类、未锁死且尚无主题，先算 1 次向量一算两用尝试轻量单流归类（尊重规则与负样本）
+        let precomputed_vec = if self.auto_organize_enabled
+            && !note.meta.topics_locked
+            && note.meta.topics.is_empty()
+        {
             let taxonomy = self.load_taxonomy_cached()?;
             let embed_text = build_embed_text(&note.meta, &new_body, &transcript_text);
             let vec = if embed_text.trim().is_empty() {
@@ -886,14 +1092,24 @@ impl Vault {
             } else {
                 self.embedder.try_embed_document(&embed_text)
             };
-            note.meta.topics = self.infer_topics_fast(
+            let inferred = self.infer_single_topic_local(
+                Some(&note.meta.id),
                 &note.meta.title,
                 &new_body,
+                &transcript_text,
                 &analysis,
                 &taxonomy,
                 &[],
                 vec.as_deref(),
             );
+            if !inferred.is_empty() {
+                let mut srcs = BTreeMap::new();
+                for t in &inferred {
+                    srcs.insert(t.clone(), TopicSource::Ai);
+                }
+                note.meta.topics = inferred;
+                note.meta.topic_sources = srcs;
+            }
             vec
         } else {
             None
@@ -925,36 +1141,135 @@ impl Vault {
         validate_note_id(id)?;
         let _note_guard = self.lock_note(id);
         let mut note = self.get_note(id)?;
-        let mut taxonomy = self.load_taxonomy_cached()?;
+        let taxonomy = self.load_taxonomy_cached()?;
+        let is_ai_source = matches!(input.source, Some(TopicSource::Ai));
 
         if let Some(new_topics) = input.topics {
             if note.meta.topics_locked && !input.force_override_locked {
                 return Err(MoteError::TopicsLocked(id.to_string()));
             }
-            let normalized = normalize_topics(&new_topics, &taxonomy);
+            let old_topics = note.meta.topics.clone();
+            let old_sources = note.meta.topic_sources.clone();
+            let old_locked = note.meta.topics_locked;
+            // 单流极简原则：每篇笔记最多归属 1 个主瀑布流
+            let mut normalized = normalize_topics(&new_topics, &taxonomy);
+            normalized.truncate(1);
             note.meta.topics = normalized.clone();
-            if input.lock_topics == Some(true) {
+            let removed_topics: Vec<String> = old_topics
+                .iter()
+                .filter(|t| !normalized.iter().any(|n| n == *t))
+                .cloned()
+                .collect();
+
+            // 维护按单个标签粒度的来源：
+            // - 显式指定 TopicSource::Ai（如 MCP/外部 AI 整理）时，新增流记为 Ai（不伪装为 Manual）；
+            // - 人类手动新增或显式确认（lock_topics == Some(true)）记为 Manual；
+            // - 未动过的已有标签保留原有来源（不降级）。
+            let mut next_sources = BTreeMap::new();
+            for t in &normalized {
+                let is_newly_added = !old_topics.iter().any(|o| o == t);
+                let src = if is_ai_source {
+                    if is_newly_added {
+                        TopicSource::Ai
+                    } else {
+                        effective_topic_source(t, &old_sources, old_locked)
+                    }
+                } else if is_newly_added || input.lock_topics == Some(true) {
+                    input.source.unwrap_or(TopicSource::Manual)
+                } else {
+                    effective_topic_source(t, &old_sources, old_locked)
+                };
+                next_sources.insert(t.clone(), src);
+            }
+            note.meta.topic_sources = next_sources;
+
+            if normalized.is_empty() {
+                // 删光错分类时自动解锁，绝不把笔记永久锁死为未分类
+                note.meta.topics_locked = false;
+            } else if !is_ai_source && input.lock_topics == Some(true) {
                 note.meta.topics_locked = true;
-                record_user_correction(
-                    &mut taxonomy,
-                    &note.meta.id,
-                    &note.meta.title,
-                    &note.body,
-                    &normalized,
-                );
-                self.save_taxonomy_cached(&taxonomy)?;
+            } else if let Some(lock) = input.lock_topics {
+                note.meta.topics_locked = lock && !is_ai_source;
+            }
+
+            // 仅人类操作同步笔记级负样本与纠偏样本（MCP/外部 AI 整理不污染用户负样本与纠偏记忆）
+            if !is_ai_source {
+                let note_id_owned = note.meta.id.clone();
+                let note_title_owned = note.meta.title.clone();
+                let note_body_owned = note.body.clone();
+                let lock_req = input.lock_topics;
+                self.update_taxonomy(|tax| {
+                    let mut dirty = false;
+                    if !removed_topics.is_empty() {
+                        let rej = tax
+                            .note_rejected_topics
+                            .entry(note_id_owned.clone())
+                            .or_default();
+                        for r in &removed_topics {
+                            if !rej.iter().any(|x| x == r) {
+                                rej.push(r.clone());
+                                dirty = true;
+                            }
+                        }
+                    }
+                    if let Some(rej) = tax.note_rejected_topics.get_mut(&note_id_owned) {
+                        let before = rej.len();
+                        rej.retain(|r| !normalized.iter().any(|n| n == r));
+                        if rej.len() != before {
+                            dirty = true;
+                        }
+                        if rej.is_empty() {
+                            tax.note_rejected_topics.remove(&note_id_owned);
+                            dirty = true;
+                        }
+                    }
+
+                    if normalized.is_empty() {
+                        if !removed_topics.is_empty() {
+                            record_user_correction_with_removed(
+                                tax,
+                                &note_id_owned,
+                                &note_title_owned,
+                                &note_body_owned,
+                                &[],
+                                &removed_topics,
+                            );
+                            dirty = true;
+                        }
+                    } else if lock_req == Some(true) {
+                        record_user_correction_with_removed(
+                            tax,
+                            &note_id_owned,
+                            &note_title_owned,
+                            &note_body_owned,
+                            &normalized,
+                            &removed_topics,
+                        );
+                        dirty = true;
+                    }
+                    Ok((dirty, ()))
+                })?;
             }
         } else if let Some(lock) = input.lock_topics {
-            note.meta.topics_locked = lock;
-            if lock && !note.meta.topics.is_empty() {
-                record_user_correction(
-                    &mut taxonomy,
-                    &note.meta.id,
-                    &note.meta.title,
-                    &note.body,
-                    &note.meta.topics,
-                );
-                self.save_taxonomy_cached(&taxonomy)?;
+            note.meta.topics_locked = lock && !is_ai_source && !note.meta.topics.is_empty();
+            if note.meta.topics_locked && !note.meta.topics.is_empty() {
+                for t in &note.meta.topics {
+                    note.meta.topic_sources.insert(t.clone(), TopicSource::Manual);
+                }
+                let note_id_owned = note.meta.id.clone();
+                let note_title_owned = note.meta.title.clone();
+                let note_body_owned = note.body.clone();
+                let topics_owned = note.meta.topics.clone();
+                self.update_taxonomy(|tax| {
+                    record_user_correction(
+                        tax,
+                        &note_id_owned,
+                        &note_title_owned,
+                        &note_body_owned,
+                        &topics_owned,
+                    );
+                    Ok((true, ()))
+                })?;
             }
         }
 
@@ -986,43 +1301,196 @@ impl Vault {
         note.meta.updated_at = Local::now();
         note.meta.version += 1;
 
-        self.persist_active_note(&note)?;
+        // 仅修改元数据，正文未变：零重算 Embedding、绝不因偶发失败误删已有向量
+        self.persist_active_note_metadata_only(&note)?;
         Ok(note)
     }
 
-    /// AI 智能整理单篇笔记（仅修改元数据区，严禁触碰正文）：
-    /// - 严格尊重 `topics_locked: true` 与 `TitleSource::User`；
-    /// - 先基于快照在锁外调用 LLM，阶段 2 持 per-note 写锁重读磁盘最新正文并只合并元数据，彻底消除并发覆写用户正文的竞态；
-    /// - 未配置 LLM 时平滑走本地规则 + 原型增强，绝不报错。
+    /// AI 智能整理单篇笔记（两阶段「本地语义召回 → 云端 LLM 精准判别」）：
+    /// - 严格尊重 `topics_locked: true` 与 `TitleSource::User`，严禁触碰正文；
+    /// - 阶段 1 锁外用本地 Embedding 语义召回最相关候选流（附代表标题）+ 最相似正/负纠偏样本 + 录音逐字稿送 LLM，
+    ///   且不把粗糙本地预猜喂给 LLM 消除锚定偏置；
+    /// - 阶段 2 持 per-note 写锁重读磁盘最新正文：若正文已被并发编辑则放弃写回陈旧分类，合并保留手工 tags，
+    ///   并走轻量元数据写盘绝不重算或删除已有正文向量；
+    /// - 遵循「克制留白原则」：无 LLM 时绝不用高频分词强造 1 篇垃圾流。
     pub fn ai_organize_note(&self, id: &str, cfg: &GlobalConfig) -> Result<Note> {
         let snapshot = self.get_note(id)?;
+        let snapshot_body = snapshot.body.clone();
+        let snapshot_transcript = self.collect_note_transcript_text(&snapshot.meta);
         let taxonomy_for_prompt = self.load_taxonomy_cached()?;
 
+        let policy = ClassificationPromptPolicy::from_config(cfg);
+        // 单流极简原则：每篇笔记最多归属 1 个主瀑布流
+        let max_topics: usize = 1;
+        let lower_snapshot = format!(
+            "{}\n{}\n{}",
+            snapshot.meta.title, snapshot.body, snapshot_transcript
+        )
+        .to_lowercase();
+        let (kw_includes_pre, kw_excludes_pre) =
+            apply_keyword_rules(&lower_snapshot, &taxonomy_for_prompt.keyword_rules, max_topics);
+        let mut forbidden_topics: Vec<String> = taxonomy_for_prompt
+            .note_rejected_topics
+            .get(&snapshot.meta.id)
+            .cloned()
+            .unwrap_or_default();
+        for ex in &kw_excludes_pre {
+            if !forbidden_topics.contains(ex) {
+                forbidden_topics.push(ex.clone());
+            }
+        }
+
+        // 极短纯文本随手记快速路径（2..=11 有效语义字符、无音频、无逐字稿、无受保护流、无关键词强命中）：
+        // 统一复用 `organize::is_short_casual_note` 口径；跳过云端 LLM 与本地向量推理，
+        // 零延迟零 Token 归入「随手记」（来源记为 Ai，用户扩写 ≥ 12 字后自动升级云端精准归类）。
+        let snapshot_has_protected = snapshot.meta.topics_locked
+            || snapshot.meta.topics.iter().any(|t| {
+                matches!(
+                    effective_topic_source(t, &snapshot.meta.topic_sources, snapshot.meta.topics_locked),
+                    TopicSource::Manual | TopicSource::Imported
+                )
+            });
+        let fast_quick_note = !snapshot.meta.has_audio
+            && snapshot.meta.recordings.is_empty()
+            && snapshot_transcript.trim().is_empty()
+            && !snapshot_has_protected
+            && kw_includes_pre.is_empty()
+            && cfg.short_note_fallback_mode != "uncategorized"
+            && !forbidden_topics.iter().any(|f| f == "随手记")
+            && is_short_casual_note(&snapshot.meta.title, &snapshot.body);
+
         // 阶段 1：外部网络推理（耗时操作，不持锁，绝不直接拿旧快照落盘）
-        let llm_suggestion = if let Some(client) = LlmClient::from_config(cfg) {
+        let llm_suggestion = if fast_quick_note {
+            None
+        } else if let Some(client) = LlmClient::from_config(cfg) {
             let overview = self.list_taxonomy()?;
-            Some(client.organize_note_with_streams(
-                &snapshot,
+            let note_vec = self
+                .index
+                .load_note_vector(&snapshot.meta.id, self.embedder.model_id())
+                .or_else(|| {
+                    let embed_text =
+                        build_embed_text(&snapshot.meta, &snapshot.body, &snapshot_transcript);
+                    if embed_text.trim().is_empty() {
+                        None
+                    } else {
+                        self.embedder.try_embed_document(&embed_text)
+                    }
+                });
+
+            let candidate_streams = self.recall_candidate_streams_for_llm(
                 &overview,
-                &taxonomy_for_prompt.corrections,
                 &cfg.pinned_streams,
+                &taxonomy_for_prompt.stream_descriptions,
+                note_vec.as_deref(),
+                &snapshot.meta.title,
+                &snapshot.body,
+            );
+            let relevant_corrections = self.recall_relevant_corrections(
+                &taxonomy_for_prompt.corrections,
+                note_vec.as_deref(),
+                6,
+            );
+
+            Some(client.organize_note_with_recalled_context(
+                &snapshot,
+                &snapshot_transcript,
+                &candidate_streams,
+                &relevant_corrections,
+                &cfg.pinned_streams,
+                &policy,
+                &forbidden_topics,
             )?)
         } else {
             None
         };
 
-        // 阶段 2：持 per-note 写锁重读磁盘最新正文与元数据，确保 100% 不丢失用户并发敲入的内容
+        // 阶段 2：持 per-note 写锁重读磁盘最新正文与元数据，确保 100% 不丢失用户并发敲入的内容；
+        // 若推理期间正文或逐字稿已被并发编辑，放弃写回陈旧分类与元数据，直接返回磁盘最新笔记。
         let _note_guard = self.lock_note(id);
         let mut note = self.get_note(id)?;
+        let transcript_text = self.collect_note_transcript_text(&note.meta);
+        if note.body != snapshot_body || transcript_text != snapshot_transcript {
+            return Ok(note);
+        }
+        let topics_changed_concurrently = note.meta.topics != snapshot.meta.topics;
+
         let taxonomy = self.load_taxonomy_cached()?;
         let analysis = analyze_body(&note.body);
+        let lower_latest = format!("{}\n{}\n{}", note.meta.title, note.body, transcript_text)
+            .to_lowercase();
+        let (kw_includes, kw_excludes) =
+            apply_keyword_rules(&lower_latest, &taxonomy.keyword_rules, max_topics);
+        let mut final_forbidden: HashSet<String> = taxonomy
+            .note_rejected_topics
+            .get(&note.meta.id)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        for ex in kw_excludes {
+            final_forbidden.insert(ex);
+        }
+
+        let all_existing_streams = self.collect_candidate_streams(&cfg.pinned_streams);
+        let mut canonical_existing_map: HashMap<String, String> = HashMap::new();
+        for s in &all_existing_streams {
+            canonical_existing_map
+                .entry(canonical_topic_key(s))
+                .or_insert_with(|| s.clone());
+        }
 
         note.meta.has_image = analysis.has_image;
         note.meta.has_code = analysis.has_code;
         note.meta.has_todo = analysis.has_todo;
         note.meta.has_link = analysis.has_link;
+        note.meta.has_audio = !note.meta.recordings.is_empty();
+        note.meta.note_kind =
+            infer_note_kind(&note.meta.title, &note.body, &analysis, note.meta.has_audio);
 
-        if let Some(suggestion) = llm_suggestion {
+        // 收集该笔记已有的受保护标签（用户手动 / 导入来源），AI 整理绝不删除它们
+        let preserved_user_topics: Vec<(String, TopicSource)> = note
+            .meta
+            .topics
+            .iter()
+            .filter_map(|t| {
+                let src = effective_topic_source(t, &note.meta.topic_sources, note.meta.topics_locked);
+                if matches!(src, TopicSource::Manual | TopicSource::Imported) {
+                    Some((t.clone(), src))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        // 快速路径复核：满足极短随手记条件直接零向量零 Token 归入「随手记」，绝不走本地向量/related_notes 误配旧流
+        let confirmed_fast_quick_note = fast_quick_note
+            && !note.meta.has_audio
+            && note.meta.recordings.is_empty()
+            && transcript_text.trim().is_empty()
+            && !note.meta.topics_locked
+            && !topics_changed_concurrently
+            && preserved_user_topics.is_empty()
+            && kw_includes.is_empty()
+            && cfg.short_note_fallback_mode != "uncategorized"
+            && !final_forbidden.contains("随手记")
+            && is_short_casual_note(&note.meta.title, &note.body);
+
+        if confirmed_fast_quick_note {
+            if note.meta.title_source != TitleSource::User {
+                note.meta.title = analysis.auto_title.clone();
+            }
+            note.meta.summary = analysis.auto_summary.clone();
+            note.meta.topics = vec!["随手记".to_string()];
+            let mut next_sources = BTreeMap::new();
+            next_sources.insert("随手记".to_string(), TopicSource::Ai);
+            note.meta.topic_sources = next_sources;
+
+            let mut tags: BTreeSet<String> = note.meta.tags.iter().cloned().collect();
+            for t in &analysis.inline_tags {
+                tags.insert(t.clone());
+            }
+            note.meta.tags = tags.into_iter().take(8).collect();
+        } else if let Some(suggestion) = llm_suggestion {
             if note.meta.title_source != TitleSource::User {
                 if let Some(title) = suggestion.title {
                     note.meta.title = title;
@@ -1031,13 +1499,65 @@ impl Vault {
             if let Some(summary) = suggestion.summary {
                 note.meta.summary = summary;
             }
-            if !note.meta.topics_locked && !suggestion.topics.is_empty() {
-                let normalized = normalize_topics(&suggestion.topics, &taxonomy);
-                if !normalized.is_empty() {
-                    note.meta.topics = normalized.into_iter().take(2).collect();
+            if !note.meta.topics_locked && !topics_changed_concurrently {
+                // 先按 canonical_topic_key 对齐全库已有流（消除空格/大小写分裂），再经别名表归一化
+                let aligned_raw: Vec<String> = suggestion
+                    .topics
+                    .into_iter()
+                    .map(|t| {
+                        let k = canonical_topic_key(&t);
+                        canonical_existing_map.get(&k).cloned().unwrap_or(t)
+                    })
+                    .collect();
+                let mut ai_normalized = normalize_topics(&aligned_raw, &taxonomy);
+                ai_normalized.retain(|t| !final_forbidden.contains(t));
+
+                let mut merged: Vec<String> = Vec::new();
+                let mut next_sources: BTreeMap<String, TopicSource> = BTreeMap::new();
+                // 1) 保留受保护的手动/导入标签
+                for (t, src) in &preserved_user_topics {
+                    if !merged.contains(t) {
+                        merged.push(t.clone());
+                        next_sources.insert(t.clone(), *src);
+                    }
                 }
+                // 2) 确定性关键词 Include 规则
+                for t in &kw_includes {
+                    let norm_k = resolve_topic_alias(t, &taxonomy).to_string();
+                    if !final_forbidden.contains(&norm_k) && !merged.contains(&norm_k) {
+                        merged.push(norm_k.clone());
+                        next_sources.insert(norm_k, TopicSource::Ai);
+                    }
+                }
+                // 3) LLM 推荐流
+                for t in ai_normalized {
+                    if !merged.contains(&t) {
+                        merged.push(t.clone());
+                        next_sources.insert(t, TopicSource::Ai);
+                    }
+                }
+                // 4) 若仍为空且属于极短纯文本随手记（排除录音笔记）且配置了归入「随手记」，兜底归入「随手记」
+                if merged.is_empty()
+                    && !note.meta.has_audio
+                    && transcript_text.trim().is_empty()
+                    && cfg.short_note_fallback_mode != "uncategorized"
+                    && !final_forbidden.contains("随手记")
+                    && is_short_casual_note(&note.meta.title, &note.body)
+                {
+                    merged.push("随手记".to_string());
+                    next_sources.insert("随手记".to_string(), TopicSource::Ai);
+                }
+
+                merged.truncate(max_topics);
+                next_sources.retain(|k, _| merged.contains(k));
+                note.meta.topics = merged;
+                note.meta.topic_sources = next_sources;
             }
-            let mut tags: BTreeSet<String> = analysis.inline_tags.into_iter().collect();
+            // 保留原有手工 Frontmatter tags，并与正文 inline_tags + LLM tags 合并去重
+            let mut tags: BTreeSet<String> = note.meta.tags.iter().cloned().collect();
+            for t in &analysis.inline_tags {
+                tags.insert(t.clone());
+            }
             for t in suggestion.tags {
                 tags.insert(t);
             }
@@ -1045,16 +1565,24 @@ impl Vault {
                 note.meta.tags = tags.into_iter().take(8).collect();
             }
         } else {
-            // 未配置 LLM：平滑降级到本地规则 + 历史纠偏向量原型增强
+            // 未配置 LLM：克制降级到本地校准原型 + 确定性关键词规则，严禁用高频分词强造 1 篇垃圾流
             if note.meta.title_source != TitleSource::User {
                 note.meta.title = analysis.auto_title.clone();
             }
             note.meta.summary = analysis.auto_summary.clone();
 
-            if !note.meta.topics_locked {
-                let transcript_text = self.collect_note_transcript_text(&note.meta);
-                let embed_text = build_embed_text(&note.meta, &note.body, &transcript_text);
-                let note_vec = self.embedder.try_embed_document(&embed_text);
+            if !note.meta.topics_locked && !topics_changed_concurrently {
+                let note_vec = self
+                    .index
+                    .load_note_vector(&note.meta.id, self.embedder.model_id())
+                    .or_else(|| {
+                        let embed_text = build_embed_text(&note.meta, &note.body, &transcript_text);
+                        if embed_text.trim().is_empty() {
+                            None
+                        } else {
+                            self.embedder.try_embed_document(&embed_text)
+                        }
+                    });
                 let mut inferred = self.infer_topics_fast(
                     &note.meta.title,
                     &note.body,
@@ -1064,11 +1592,15 @@ impl Vault {
                     note_vec.as_deref(),
                 );
 
-                // 若仍未命中任何已有流，用本地语义向量查最近邻旧卡继承归属
+                // 若未命中，仅在最近邻超过校准强阈值时才继承旧流（宁缺毋滥）
                 if inferred.is_empty() {
+                    let cal = self
+                        .index
+                        .estimate_similarity_calibration(self.embedder.as_ref());
                     if let Ok(related) = self.related_notes(&note.meta.id, 3) {
                         for rel in related {
-                            if !rel.note.topics.is_empty() {
+                            if rel.similarity >= cal.assign_threshold && !rel.note.topics.is_empty()
+                            {
                                 inferred = normalize_topics(&rel.note.topics, &taxonomy)
                                     .into_iter()
                                     .take(1)
@@ -1078,18 +1610,44 @@ impl Vault {
                         }
                     }
                 }
+                inferred.retain(|t| !final_forbidden.contains(t));
 
-                // 主动点「智能归类」且库里尚无任何匹配流时，提炼核心概念词作为首个轻主题
-                if inferred.is_empty() {
-                    if let Some(kw) =
-                        extract_local_keywords(&note.meta.title, &note.body, 1).into_iter().next()
-                    {
-                        inferred = vec![kw];
+                let mut merged: Vec<String> = Vec::new();
+                let mut next_sources: BTreeMap<String, TopicSource> = BTreeMap::new();
+                for (t, src) in &preserved_user_topics {
+                    if !merged.contains(t) {
+                        merged.push(t.clone());
+                        next_sources.insert(t.clone(), *src);
                     }
                 }
-
-                if !inferred.is_empty() {
-                    note.meta.topics = inferred;
+                for t in &kw_includes {
+                    let norm_k = resolve_topic_alias(t, &taxonomy).to_string();
+                    if !final_forbidden.contains(&norm_k) && !merged.contains(&norm_k) {
+                        merged.push(norm_k.clone());
+                        next_sources.insert(norm_k, TopicSource::Ai);
+                    }
+                }
+                for t in inferred {
+                    if !merged.contains(&t) {
+                        merged.push(t.clone());
+                        next_sources.insert(t, TopicSource::Ai);
+                    }
+                }
+                if merged.is_empty()
+                    && !note.meta.has_audio
+                    && transcript_text.trim().is_empty()
+                    && cfg.short_note_fallback_mode != "uncategorized"
+                    && !final_forbidden.contains("随手记")
+                    && is_short_casual_note(&note.meta.title, &note.body)
+                {
+                    merged.push("随手记".to_string());
+                    next_sources.insert("随手记".to_string(), TopicSource::Ai);
+                }
+                if !merged.is_empty() {
+                    merged.truncate(max_topics);
+                    next_sources.retain(|k, _| merged.contains(k));
+                    note.meta.topics = merged;
+                    note.meta.topic_sources = next_sources;
                 }
             }
 
@@ -1105,19 +1663,319 @@ impl Vault {
             note.meta.tags = tags.into_iter().take(8).collect();
         }
 
-        note.meta.updated_at = Local::now();
+        // 确定性录音线索（单流兜底，严格尊重笔记级负样本）：仅无流且未被用户移出「会议纪要」时兜底归入
+        ensure_meeting_topic_clue(&mut note.meta, &final_forbidden);
+
+        // AI 整理仅更新摘要/标签/瀑布流等派生元数据，不修改 `updated_at`，不重算/不误删正文向量
         note.meta.version += 1;
-        self.persist_active_note(&note)?;
+        self.persist_active_note_metadata_only(&note)?;
         Ok(note)
     }
 
-    /// 「问笔记」综合问答：
-    /// 先用混合引擎检索 Top N 笔记；若配置了 LLM 则输出带 `[1][2]` 引用角标的精炼中文综述；
-    /// 若未配置 LLM（或远端暂时不可达），自动拼接清晰的结构化检索摘要与原文引用，不报错。
+    /// Stage 1 语义召回：为单篇笔记召回最相关的候选已有流（含全部置顶流 + 语义 Top-18 + 高频 Top-8 + 流说明 + 代表标题）
+    fn recall_candidate_streams_for_llm(
+        &self,
+        overview: &TaxonomyOverview,
+        pinned_streams: &[String],
+        stream_descriptions: &BTreeMap<String, String>,
+        note_vec: Option<&[f32]>,
+        title: &str,
+        body: &str,
+    ) -> Vec<CandidateStreamContext> {
+        let mut count_map: HashMap<String, usize> = HashMap::new();
+        for t in overview
+            .active_topics
+            .iter()
+            .chain(overview.archived_topics.iter())
+        {
+            count_map.insert(t.name.clone(), t.note_count);
+        }
+
+        let pinned_set: HashSet<String> = pinned_streams
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !is_placeholder_topic(s))
+            .collect();
+
+        let mut selected_names: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        // 1. 全部置顶流优先进入候选
+        for s in pinned_streams {
+            let clean = s.trim();
+            if !clean.is_empty() && !is_placeholder_topic(clean) && seen.insert(clean.to_string()) {
+                selected_names.push(clean.to_string());
+            }
+        }
+
+        // 2. 文本词边界直接提及的已有健康流（含具体项目/客户流核心专名，如「珂睿斯」->「01 珂睿斯 AI 项目」）优先召回
+        let lower_text = format!("{}\n{}", title, body).to_lowercase();
+        for t in overview
+            .active_topics
+            .iter()
+            .chain(overview.archived_topics.iter())
+        {
+            let clean = t.name.trim();
+            let direct_hit = clean.chars().count() >= 2 && contains_term_smart(&lower_text, clean);
+            let core_entity_hit = extract_stream_core_entity(clean)
+                .map(|ent| contains_term_smart(&lower_text, &ent))
+                .unwrap_or(false);
+            if !is_placeholder_topic(clean)
+                && (pinned_set.contains(clean) || !is_generic_topic_name(clean))
+                && !is_offline_compound_topic_name(clean)
+                && (direct_hit || core_entity_hit)
+                && seen.insert(clean.to_string())
+            {
+                selected_names.push(clean.to_string());
+            }
+        }
+
+        // 3. 基于本地 Embedding 黄金质心语义召回 Top-18 最相关流（打破 24 流死截断）
+        if let Some(nv) = note_vec.filter(|v| !v.is_empty()) {
+            if let Ok(centroids) = self.index.load_topic_centroids_arc(self.embedder.as_ref()) {
+                let mut scored: Vec<(String, f64)> = centroids
+                    .iter()
+                    .filter(|(name, c)| {
+                        !is_placeholder_topic(name)
+                            && (pinned_set.contains(name.as_str()) || !is_generic_topic_name(name))
+                            && !is_offline_compound_topic_name(name)
+                            && c.len() == nv.len()
+                    })
+                    .map(|(name, c)| (name.clone(), cosine_similarity(nv, c)))
+                    .collect();
+                scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                for (name, _) in scored.into_iter().take(18) {
+                    if seen.insert(name.clone()) {
+                        selected_names.push(name);
+                    }
+                }
+            }
+        }
+
+        // 4. 补齐 Top-8 高频活跃流（成熟度 >= 2 优先）防止冷启动空白
+        for t in overview
+            .active_topics
+            .iter()
+            .filter(|t| t.note_count >= 2)
+            .take(8)
+        {
+            let clean = t.name.trim();
+            if !clean.is_empty()
+                && !is_placeholder_topic(clean)
+                && !is_generic_topic_name(clean)
+                && !is_offline_compound_topic_name(clean)
+                && seen.insert(clean.to_string())
+            {
+                selected_names.push(clean.to_string());
+            }
+        }
+        selected_names.truncate(30);
+
+        let sample_titles_map = self
+            .index
+            .load_topic_representative_titles(&selected_names, 3)
+            .unwrap_or_default();
+
+        selected_names
+            .into_iter()
+            .map(|name| {
+                let note_count = count_map.get(&name).copied().unwrap_or(0);
+                let pinned = pinned_set.contains(&name);
+                let sample_titles = sample_titles_map.get(&name).cloned().unwrap_or_default();
+                let description = stream_descriptions.get(&name).cloned();
+                CandidateStreamContext {
+                    name,
+                    note_count,
+                    pinned,
+                    sample_titles,
+                    description,
+                }
+            })
+            .collect()
+    }
+
+    /// 读取用户配置的分类规则（瀑布流说明 + 确定性关键词规则）
+    pub fn get_classification_rules(&self) -> Result<ClassificationRules> {
+        let store = self.load_taxonomy_cached()?;
+        Ok(ClassificationRules {
+            stream_descriptions: store.stream_descriptions,
+            keyword_rules: store.keyword_rules,
+        })
+    }
+
+    /// 保存用户配置的分类规则（瀑布流说明 + 确定性关键词规则）
+    pub fn save_classification_rules(
+        &self,
+        rules: ClassificationRules,
+    ) -> Result<ClassificationRules> {
+        let mut clean_descs = BTreeMap::new();
+        for (k, v) in rules.stream_descriptions {
+            let ck = k.trim().trim_start_matches('#').trim().to_string();
+            let cv = v.trim().to_string();
+            if !ck.is_empty() && !cv.is_empty() {
+                clean_descs.insert(ck, truncate_chars(&cv, 200));
+            }
+        }
+        let mut clean_rules = Vec::new();
+        let mut seen_rule = HashSet::new();
+        for mut r in rules.keyword_rules {
+            r.keyword = r.keyword.trim().to_string();
+            r.topic = r.topic.trim().trim_start_matches('#').trim().to_string();
+            if r.keyword.is_empty() || r.topic.is_empty() {
+                continue;
+            }
+            if r.id.trim().is_empty() {
+                r.id = format!("kr-{:08x}", rand::thread_rng().gen::<u32>());
+            }
+            let dedup_key = format!(
+                "{}|{}|{:?}",
+                r.keyword.to_lowercase(),
+                r.topic.to_lowercase(),
+                r.mode
+            );
+            if seen_rule.insert(dedup_key) {
+                clean_rules.push(r);
+            }
+        }
+        let descs_for_ret = clean_descs.clone();
+        let rules_for_ret = clean_rules.clone();
+        self.update_taxonomy(|store| {
+            store.stream_descriptions = clean_descs;
+            store.keyword_rules = clean_rules;
+            Ok((true, ()))
+        })?;
+        Ok(ClassificationRules {
+            stream_descriptions: descs_for_ret,
+            keyword_rules: rules_for_ret,
+        })
+    }
+
+    /// 按瀑布流批量标记该流下所有活跃笔记的标签来源（例如一键把某历史文件夹流标记为「我手动建的」），
+    /// 仅更新 Frontmatter 与轻量索引，零向量重算，绝不触碰正文。
+    pub fn mark_stream_source(
+        &self,
+        topic: &str,
+        source: TopicSource,
+    ) -> Result<MarkStreamSourceResult> {
+        let clean = topic.trim().trim_start_matches('#').trim();
+        if clean.is_empty() {
+            return Err(MoteError::Config("瀑布流名称不能为空".into()));
+        }
+        let note_ids = self.index.list_active_note_ids_by_topic(clean)?;
+        let mut updated_notes = 0usize;
+        for nid in note_ids {
+            if validate_note_id(&nid).is_err() {
+                continue;
+            }
+            let _guard = self.lock_note(&nid);
+            let Ok(mut note) = self.get_note(&nid) else {
+                continue;
+            };
+            if !note.meta.topics.iter().any(|t| t == clean) {
+                continue;
+            }
+            let cur_src =
+                effective_topic_source(clean, &note.meta.topic_sources, note.meta.topics_locked);
+            let should_unlock = source == TopicSource::Ai && note.meta.topics_locked;
+            if cur_src == source
+                && note.meta.topic_sources.get(clean) == Some(&source)
+                && !should_unlock
+            {
+                continue;
+            }
+            note.meta.topic_sources.insert(clean.to_string(), source);
+            // 降级为 Ai 时若笔记已无任何 Manual 标签，必须同步解锁 topics_locked，避免继续锁死
+            if source == TopicSource::Ai && note.meta.topics_locked {
+                let still_has_manual = note.meta.topics.iter().any(|t| {
+                    note.meta.topic_sources.get(t).copied() == Some(TopicSource::Manual)
+                });
+                if !still_has_manual {
+                    note.meta.topics_locked = false;
+                }
+            }
+            note.meta.version += 1;
+            self.persist_active_note_metadata_only(&note)?;
+            updated_notes += 1;
+        }
+        Ok(MarkStreamSourceResult {
+            topic: clean.to_string(),
+            source,
+            updated_notes,
+        })
+    }
+
+    /// 基于当前笔记向量语义召回最相似的历史人工纠偏样本（替代“最近 10 条”）
+    fn recall_relevant_corrections(
+        &self,
+        corrections: &[TopicCorrection],
+        note_vec: Option<&[f32]>,
+        limit: usize,
+    ) -> Vec<TopicCorrection> {
+        if corrections.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let Some(nv) = note_vec.filter(|v| !v.is_empty()) else {
+            return corrections.iter().rev().take(limit).cloned().collect();
+        };
+        let items: Vec<(String, String)> = corrections
+            .iter()
+            .map(|c| (format!("corr:{}", c.note_id), c.sample_text.clone()))
+            .collect();
+        let vec_map = self
+            .index
+            .load_or_compute_auxiliary_vectors(&items, self.embedder.as_ref(), false)
+            .unwrap_or_default();
+
+        let mut scored: Vec<(usize, f64)> = corrections
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, c)| {
+                let key = format!("corr:{}", c.note_id);
+                let v = vec_map.get(&key)?;
+                if v.len() != nv.len() {
+                    return None;
+                }
+                Some((idx, cosine_similarity(nv, v)))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let min_sim = if self.embedder.is_dense_semantic() {
+            0.35
+        } else {
+            0.10
+        };
+        let mut out: Vec<TopicCorrection> = scored
+            .into_iter()
+            .filter(|(_, sim)| *sim >= min_sim)
+            .take(limit)
+            .map(|(idx, _)| corrections[idx].clone())
+            .collect();
+        if out.is_empty() {
+            // 若无高相似纠偏，仅兜底展示最近 2 条作风格示范
+            out = corrections.iter().rev().take(2.min(limit)).cloned().collect();
+        }
+        out
+    }
+
+    /// 「问笔记」综合问答（单流极简）：
+    /// 支持可选单流范围 `topic_scope`；先跑零 LLM 自然语言意图拆解（时间/单瀑布流/形态/待办）；
+    /// 若拆出结构化条件则优先结构化混合检索，命中为空时自动回退无结构化过滤的混合检索兜底；
+    /// 若配置了 LLM 则输出带 `[1][2]` 引用角标的中文综述，否则输出结构化本地检索摘录，不报错。
     pub fn ask_notes(
         &self,
         question: &str,
         limit: usize,
+        cfg: &GlobalConfig,
+    ) -> Result<AskNotesResponse> {
+        self.ask_notes_in_topic(question, limit, None, cfg)
+    }
+
+    pub fn ask_notes_in_topic(
+        &self,
+        question: &str,
+        limit: usize,
+        topic_scope: Option<&str>,
         cfg: &GlobalConfig,
     ) -> Result<AskNotesResponse> {
         let trimmed_q = question.trim();
@@ -1126,22 +1984,65 @@ impl Vault {
                 answer: "请输入你想向笔记库提出的问题。".to_string(),
                 used_llm: false,
                 citations: Vec::new(),
+                parsed_query: None,
             });
         }
 
         let effective_limit = if limit == 0 { 6 } else { limit.min(20) };
-        let hits = self.search_notes(&SearchQuery {
-            query: trimmed_q.to_string(),
-            limit: Some(effective_limit),
-            mode: SearchMode::Hybrid,
-            ..Default::default()
-        })?;
+        let explicit_topic = topic_scope
+            .map(|s| s.trim().trim_start_matches('#').trim().to_string())
+            .filter(|s| !s.is_empty());
+        let parsed = self.parse_natural_query(trimmed_q).unwrap_or_else(|_| {
+            parse_natural_query_core(trimmed_q, Local::now(), &[])
+        });
+        let has_structured = parsed.has_structured_filters();
+        let parsed_for_resp = has_structured.then_some(parsed.clone());
+
+        let apply_single_topic_scope = |q: &mut SearchQuery| {
+            if let Some(ref tp) = explicit_topic {
+                // 单流极简：存在显式单流范围时强制以该流为唯一流筛选，绝不与自然语言意图拼成双流 AND 交集
+                q.topic = Some(tp.clone());
+                q.topics = vec![tp.clone()];
+                q.soft_topics = false;
+            }
+        };
+
+        let mut hits = if has_structured {
+            let mut structured_q = parsed.to_search_query(effective_limit);
+            apply_single_topic_scope(&mut structured_q);
+            self.search_notes(&structured_q)?
+        } else {
+            let mut fallback_q = SearchQuery {
+                query: trimmed_q.to_string(),
+                limit: Some(effective_limit),
+                mode: SearchMode::Hybrid,
+                ..Default::default()
+            };
+            apply_single_topic_scope(&mut fallback_q);
+            self.search_notes(&fallback_q)?
+        };
+
+        if hits.is_empty() && has_structured {
+            let mut fallback_q = SearchQuery {
+                query: trimmed_q.to_string(),
+                limit: Some(effective_limit),
+                mode: SearchMode::Hybrid,
+                ..Default::default()
+            };
+            apply_single_topic_scope(&mut fallback_q);
+            hits = self.search_notes(&fallback_q)?;
+        }
 
         if hits.is_empty() {
+            let empty_msg = match explicit_topic {
+                Some(ref tp) => format!("在瀑布流「{}」中未检索到与「{}」直接相关的笔记。", tp, trimmed_q),
+                None => format!("在当前笔记库中未检索到与「{}」直接相关的笔记。", trimmed_q),
+            };
             return Ok(AskNotesResponse {
-                answer: format!("在当前笔记库中未检索到与「{}」直接相关的笔记。", trimmed_q),
+                answer: empty_msg,
                 used_llm: false,
                 citations: Vec::new(),
+                parsed_query: parsed_for_resp,
             });
         }
 
@@ -1177,6 +2078,7 @@ impl Vault {
                         answer,
                         used_llm: true,
                         citations,
+                        parsed_query: parsed_for_resp,
                     });
                 }
                 Ok(_) | Err(_) => {
@@ -1185,6 +2087,7 @@ impl Vault {
                         answer: fallback,
                         used_llm: false,
                         citations,
+                        parsed_query: parsed_for_resp,
                     });
                 }
             }
@@ -1195,6 +2098,7 @@ impl Vault {
             answer,
             used_llm: false,
             citations,
+            parsed_query: parsed_for_resp,
         })
     }
 
@@ -1222,6 +2126,27 @@ impl Vault {
 
     fn persist_active_note(&self, note: &Note) -> Result<()> {
         self.persist_active_note_with_vector(note, None)
+    }
+
+    /// 轻量元数据落盘：仅变更 Frontmatter 元数据（topics/tags/title/summary/topics_locked）时使用，
+    /// 零重复 Embedding 推理，且 100% 保留已有正文向量绝不误删。
+    fn persist_active_note_metadata_only(&self, note: &Note) -> Result<()> {
+        let serialized = serialize_note_file(&note.meta, &note.body)?;
+        let hash = sha256_hex(&serialized);
+        write_atomic(&note.path, serialized.as_bytes())?;
+        self.register_suppressed_hash(&note.path, &hash);
+        let transcript_text = self.collect_note_transcript_text(&note.meta);
+        self.index.upsert_note_with_precomputed_vector(
+            &note.meta,
+            &note.body,
+            &transcript_text,
+            &hash,
+            false,
+            self.embedder.as_ref(),
+            None,
+            true,
+        )?;
+        Ok(())
     }
 
     fn persist_active_note_with_vector(
@@ -1595,14 +2520,57 @@ impl Vault {
         let taxonomy = self.load_taxonomy_cached()?;
         let analysis = analyze_body(&merged_body);
 
-        let mut merged_topics = target.meta.topics.clone();
+        // 单流极简收敛：合并两张卡时保留优先级最高的 1 个主瀑布流（Manual > Imported > Ai；同级优先 target），
+        // 被收敛掉的另一侧流名降级保留为 tags 关键词线索，绝不制造多流笔记且完整保留 topic_sources。
+        let mut candidates: Vec<(String, TopicSource, bool, bool)> = Vec::new();
+        for t in &target.meta.topics {
+            let norm = resolve_topic_alias(t, &taxonomy).to_string();
+            if norm.is_empty() {
+                continue;
+            }
+            let src = effective_topic_source(t, &target.meta.topic_sources, target.meta.topics_locked);
+            candidates.push((norm, src, true, target.meta.topics_locked));
+        }
         for t in &source.meta.topics {
-            if !merged_topics.contains(t) {
-                merged_topics.push(t.clone());
+            let norm = resolve_topic_alias(t, &taxonomy).to_string();
+            if norm.is_empty() {
+                continue;
+            }
+            let src = effective_topic_source(t, &source.meta.topic_sources, source.meta.topics_locked);
+            candidates.push((norm, src, false, source.meta.topics_locked));
+        }
+
+        let mut best_by_topic: Vec<(String, TopicSource, bool, bool)> = Vec::new();
+        for (name, src, from_target, was_locked) in candidates {
+            if let Some(existing) = best_by_topic.iter_mut().find(|x| x.0 == name) {
+                if src > existing.1 {
+                    existing.1 = src;
+                }
+                existing.2 = existing.2 || from_target;
+                existing.3 = existing.3 || was_locked;
+            } else {
+                best_by_topic.push((name, src, from_target, was_locked));
             }
         }
-        target.meta.topics = normalize_topics(&merged_topics, &taxonomy);
-        target.meta.topics_locked = target.meta.topics_locked || source.meta.topics_locked;
+        best_by_topic.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+
+        let mut demoted_topic_tags: Vec<String> = Vec::new();
+        if let Some((primary, primary_src, _, primary_locked)) = best_by_topic.first().cloned() {
+            target.meta.topics = vec![primary.clone()];
+            let mut next_sources = BTreeMap::new();
+            next_sources.insert(primary.clone(), primary_src);
+            target.meta.topic_sources = next_sources;
+            target.meta.topics_locked = primary_src == TopicSource::Manual && primary_locked;
+            for (other, _, _, _) in best_by_topic.into_iter().skip(1) {
+                if other != primary && !is_placeholder_topic(&other) {
+                    demoted_topic_tags.push(other);
+                }
+            }
+        } else {
+            target.meta.topics.clear();
+            target.meta.topic_sources.clear();
+            target.meta.topics_locked = false;
+        }
 
         let mut tag_set: BTreeSet<String> = target.meta.tags.iter().cloned().collect();
         for t in &source.meta.tags {
@@ -1610,6 +2578,9 @@ impl Vault {
         }
         for t in &analysis.inline_tags {
             tag_set.insert(t.clone());
+        }
+        for t in demoted_topic_tags {
+            tag_set.insert(t);
         }
         target.meta.tags = tag_set.into_iter().collect();
 
@@ -1636,20 +2607,29 @@ impl Vault {
             }
         }
 
-        if target.meta.title_source == TitleSource::Auto {
+        let merged_title = if target.meta.title_source == TitleSource::Auto {
             if source.meta.title_source == TitleSource::User && !source.meta.title.trim().is_empty() {
-                target.meta.title = source.meta.title.clone();
                 target.meta.title_source = TitleSource::User;
+                source.meta.title.clone()
             } else {
-                target.meta.title = analysis.auto_title;
+                analysis.auto_title.clone()
             }
-        }
+        } else {
+            target.meta.title.clone()
+        };
+        target.meta.has_audio = !target.meta.recordings.is_empty();
+        target.meta.note_kind = infer_note_kind(
+            &merged_title,
+            &merged_body,
+            &analysis,
+            target.meta.has_audio,
+        );
+        target.meta.title = merged_title;
         target.meta.summary = analysis.auto_summary;
         target.meta.has_image = analysis.has_image;
         target.meta.has_code = analysis.has_code;
         target.meta.has_todo = analysis.has_todo;
         target.meta.has_link = analysis.has_link;
-        target.meta.has_audio = !target.meta.recordings.is_empty();
         target.meta.updated_at = Local::now();
         target.meta.version += 1;
         target.body = merged_body;
@@ -1724,6 +2704,9 @@ impl Vault {
                 new_second.meta.recordings.push(cloned);
             }
             new_second.meta.has_audio = !new_second.meta.recordings.is_empty();
+            if new_second.meta.has_audio {
+                new_second.meta.note_kind = NoteKind::Meeting;
+            }
             second_modified = true;
         }
 
@@ -1766,443 +2749,2309 @@ impl Vault {
             .taxonomy_overview(self.active_topic_days, store.corrections.len())
     }
 
-    /// 一键无损重洗（Re-cluster）：
-    /// - 如果提供显式 `mappings`（例如将 ["AI产品", "人工智能"] 合并到 "AI 工程"），按映射合并并持久化到 aliases；
-    /// - 如果 `mappings` 为空，自动使用本地向量聚类对所有未锁定笔记重新归纳主题；
-    /// - 严格尊重 `topics_locked: true`，绝不动正文与文件路径。
-    pub fn recluster_topics(&self, mappings: &[ReclusterMapping]) -> Result<ReclusterReport> {
-        self.recluster_topics_with_progress(mappings, |_| {})
+    /// 瀑布流全景台聚合视图（纯 SQLite 高效聚合，不逐篇读 `.md` 文件）
+    pub fn get_stream_explorer(
+        &self,
+        query: Option<&str>,
+        selected_topics: &[String],
+        include_archived: bool,
+        since: Option<&str>,
+        until: Option<&str>,
+    ) -> Result<StreamExplorerData> {
+        self.index.get_stream_explorer(
+            query,
+            selected_topics,
+            include_archived,
+            self.active_topic_days,
+            &self.pinned_streams,
+            self.embedder.as_ref(),
+            since,
+            until,
+        )
     }
 
-    /// 带实时进度回调的高速一键无损重洗（纯本地离线命名，保持向后兼容）。
-    pub fn recluster_topics_with_progress<F>(
-        &self,
-        mappings: &[ReclusterMapping],
-        on_progress: F,
-    ) -> Result<ReclusterReport>
-    where
-        F: FnMut(ReclusterProgress),
-    {
-        self.recluster_topics_with_config(mappings, None, on_progress)
+    fn audit_undo_path(&self) -> PathBuf {
+        self.meta_dir().join("last_audit_undo.json")
     }
 
-    /// 带配置与实时进度回调的高速一键无损重洗：
-    /// - 无映射时直接基于常驻 `VectorMatrixCache` 跑扁平向量聚类（软收敛至 15~50 个高层主题），
-    ///   仅拉取每簇代表样本的 `title + summary` 命名；
-    /// - 若 `cfg` 中已配置 LLM，优先用单次批量请求让 LLM 为各簇生成 2~6 字高层中文主题名，
-    ///   网络失败或单簇异常时平滑降级到本地关键词命名；
-    /// - 仅读盘修改真正发生变化的 `.md` 文件，使用 `write_atomic_fast` + `sync_dir` + 单事务 `update_notes_topics_batch`，
-    ///   完全跳过正文分词与向量重算。
-    pub fn recluster_topics_with_config<F>(
+    /// 老文件分类体检（纯只读分析、零写盘）：
+    /// 严格遵循「对的不动、错的纠正、克制留白」三原则：
+    /// 1. 构建含 `topics_locked`(3x) 与 `corrections`(3x) 的健康流黄金质心，检测同义/格式差异流；
+    /// 2. 采用 Leave-One-Out 质心 + 词边界实体提及 + 自适应阈值逐篇逐标签体检：
+    ///    - 健康老文件 100% 保持 Stay（0 改动、不耗 LLM Token）；
+    ///    - 精准揪出孤立错配、多流错贴副标签（如金融笔记挂「做菜」）、伪流/泛词/1 篇碎片流与未分类笔记；
+    /// 3. 若配置云端 LLM，仅对筛出的疑似错配/灰区项分批精审（对的二次保底 keep，错的给出自然语言理由）；
+    /// 4. 返回完整变更账单，待用户在前端审阅勾选后再执行 `apply_classification_audit`。
+    pub fn audit_classification_with_progress<F>(
         &self,
-        mappings: &[ReclusterMapping],
-        cfg: Option<&GlobalConfig>,
+        cfg: &GlobalConfig,
         mut on_progress: F,
-    ) -> Result<ReclusterReport>
+    ) -> Result<ClassificationAuditReport>
     where
-        F: FnMut(ReclusterProgress),
+        F: FnMut(ClassificationAuditProgress),
     {
-        let mut store = self.load_taxonomy_cached()?;
-        let mut merged_aliases = 0usize;
+        let audit_id = format!(
+            "audit-{}-{:04x}",
+            Local::now().format("%Y%m%d%H%M%S"),
+            rand::thread_rng().gen::<u16>()
+        );
 
-        for m in mappings {
-            let target = m.to.trim();
-            if target.is_empty() || is_placeholder_topic(target) {
+        on_progress(ClassificationAuditProgress {
+            stage: "scanning".to_string(),
+            processed: 0,
+            total: 0,
+            message: "正在扫描笔记库与向量索引…".to_string(),
+        });
+
+        let active_notes: Vec<AuditNoteRow> = self.index.list_active_notes_for_audit()?;
+        let total_notes = active_notes.len();
+        let locked_count = active_notes.iter().filter(|n| n.topics_locked).count();
+        let store = self.load_taxonomy_cached()?;
+        let policy = ClassificationPromptPolicy::from_config(cfg);
+        let max_topics: usize = 1;
+        let vec_snapshot = self
+            .index
+            .extract_all_active_vectors_snapshot(self.embedder.as_ref())?;
+        let cal = self
+            .index
+            .estimate_similarity_calibration(self.embedder.as_ref());
+        let llm_client = LlmClient::from_config(cfg);
+
+        // 建立 note_id -> vector row 索引
+        let mut id_to_vec_row: HashMap<String, usize> =
+            HashMap::with_capacity(vec_snapshot.ids.len());
+        for (row, id) in vec_snapshot.ids.iter().enumerate() {
+            id_to_vec_row.insert(id.clone(), row);
+        }
+
+        // 1. 收集用户锚定流（置顶流 ∪ 手动/导入来源流 ∪ 关键词规则目标流）与各流计数
+        let mut pinned_set: HashSet<String> = HashSet::new();
+        for s in &cfg.pinned_streams {
+            let clean = s.trim().trim_start_matches('#').trim();
+            if !clean.is_empty() && !is_placeholder_topic(clean) {
+                pinned_set.insert(clean.to_string());
+            }
+        }
+        let mut user_anchored_streams: HashSet<String> = pinned_set.clone();
+        for rule in &store.keyword_rules {
+            let t = rule.topic.trim().trim_start_matches('#').trim();
+            if !t.is_empty() && !is_placeholder_topic(t) {
+                user_anchored_streams.insert(t.to_string());
+            }
+        }
+        for desc_stream in store.stream_descriptions.keys() {
+            let t = desc_stream.trim();
+            if !t.is_empty() && !is_placeholder_topic(t) {
+                user_anchored_streams.insert(t.to_string());
+            }
+        }
+        let mut raw_stream_counts: HashMap<String, usize> = HashMap::new();
+        for row in &active_notes {
+            let mut seen_in_note = HashSet::new();
+            for raw in &row.topics {
+                let clean = raw.trim().trim_start_matches('#').trim();
+                let resolved = resolve_topic_alias(clean, &store);
+                if resolved.is_empty() || is_placeholder_topic(resolved) {
+                    continue;
+                }
+                if seen_in_note.insert(resolved.to_string()) {
+                    *raw_stream_counts.entry(resolved.to_string()).or_insert(0) += 1;
+                    let src = effective_topic_source(raw, &row.topic_sources, row.topics_locked);
+                    if matches!(src, TopicSource::Manual | TopicSource::Imported) {
+                        user_anchored_streams.insert(resolved.to_string());
+                    }
+                }
+            }
+        }
+
+        on_progress(ClassificationAuditProgress {
+            stage: "building_prototypes".to_string(),
+            processed: 0,
+            total: total_notes,
+            message: "正在构建健康瀑布流黄金原型…".to_string(),
+        });
+
+        // 2. 检测规范化同义流（大小写/空格/连接符差异）以及带前导 1~2 位旧编号的流名规范化建议（默认不勾选）
+        let mut by_canon_key: HashMap<String, Vec<(String, usize, bool)>> = HashMap::new();
+        for (name, &cnt) in &raw_stream_counts {
+            let key = canonical_topic_key(name);
+            if key.is_empty() {
                 continue;
             }
-            for src in &m.from {
-                let s = src.trim();
-                if s.is_empty() || s == target || is_placeholder_topic(s) {
-                    continue;
-                }
-                // 防环状别名：如果 target 沿现有 aliases 链最终会回到 s，先移除会成环的边
-                if creates_alias_cycle(&store.aliases, s, target) {
-                    continue;
-                }
-                store.aliases.insert(s.to_string(), target.to_string());
-                merged_aliases += 1;
+            by_canon_key.entry(key).or_default().push((
+                name.clone(),
+                cnt,
+                user_anchored_streams.contains(name),
+            ));
+        }
+
+        let mut merge_map: HashMap<String, String> = HashMap::new();
+        let mut stream_merges: Vec<StreamMergeProposal> = Vec::new();
+        for (_key, mut group) in by_canon_key {
+            if group.len() <= 1 {
+                continue;
+            }
+            group.sort_by(|a, b| {
+                b.2.cmp(&a.2)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| a.0.len().cmp(&b.0.len()))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            let target = group[0].0.clone();
+            let mut froms = Vec::new();
+            let mut affected = 0usize;
+            for (name, cnt, _) in group.into_iter().skip(1) {
+                merge_map.insert(name.clone(), target.clone());
+                froms.push(name);
+                affected += cnt;
+            }
+            if !froms.is_empty() {
+                stream_merges.push(StreamMergeProposal {
+                    from_topics: froms,
+                    target_topic: target,
+                    affected_count: affected,
+                    reason: "同义格式差异（空格/大小写）自动归一化".to_string(),
+                    default_selected: true,
+                    proposal_kind: "duplicate".to_string(),
+                });
             }
         }
 
-        let (scanned_notes, skipped_locked_notes) = self.index.count_active_and_locked()?;
-        on_progress(ReclusterProgress {
-            stage: "prepare".to_string(),
-            scanned: 0,
-            updated: 0,
-            total: scanned_notes,
-        });
+        // 旧编号/冗长流名规范化提案（如「01 珂睿斯 AI 项目」->「珂睿斯AI项目」）：默认不勾选，供用户自主确认
+        for (name, &cnt) in &raw_stream_counts {
+            if merge_map.contains_key(name) {
+                continue;
+            }
+            if let Some(clean_name) = strip_leading_sort_prefix(name) {
+                stream_merges.push(StreamMergeProposal {
+                    from_topics: vec![name.clone()],
+                    target_topic: clean_name,
+                    affected_count: cnt,
+                    reason: "去除前导排序编号、规范为简洁短名（默认不勾选）".to_string(),
+                    default_selected: false,
+                    proposal_kind: "normalize_prefix".to_string(),
+                });
+            }
+        }
 
-        let mut to_update: Vec<(String, Vec<String>)> = Vec::new();
+        let normalize_stream = |raw: &str, mmap: &HashMap<String, String>| -> String {
+            let clean = raw.trim().trim_start_matches('#').trim();
+            let resolved = resolve_topic_alias(clean, &store);
+            mmap.get(resolved)
+                .cloned()
+                .unwrap_or_else(|| resolved.to_string())
+        };
 
-        if mappings.is_empty() {
-            on_progress(ReclusterProgress {
-                stage: "clustering".to_string(),
-                scanned: 0,
-                updated: 0,
-                total: scanned_notes,
+        // 3. 计算合并归一化后的流计数、成员索引与加权质心和（手动/锁定 3x + 导入 2x + 纠偏正样本 3x + AI 1x）
+        let dims = vec_snapshot.dims;
+        let mut stream_counts: HashMap<String, usize> = HashMap::new();
+        let mut stream_locked_counts: HashMap<String, usize> = HashMap::new();
+        let mut stream_members: HashMap<String, Vec<usize>> = HashMap::new();
+        // (weighted_sum_vec, total_weight, raw_member_count)
+        let mut stream_vec_sums: HashMap<String, (Vec<f32>, f32, usize)> = HashMap::new();
+        // 记录纠偏正样本向量和，供重建黑洞流纯净核心质心复用
+        let mut stream_corr_sums: HashMap<String, (Vec<f32>, f32)> = HashMap::new();
+
+        for (note_idx, note_row) in active_notes.iter().enumerate() {
+            let id = &note_row.id;
+            let topics = &note_row.topics;
+            let topic_sources = &note_row.topic_sources;
+            let locked = note_row.topics_locked;
+            let mut seen = HashSet::new();
+            let row_vec_opt = id_to_vec_row.get(id).and_then(|&row| {
+                if dims == 0 {
+                    return None;
+                }
+                let slice = &vec_snapshot.data[row * dims..(row + 1) * dims];
+                if dot_product(slice, slice) > 1e-10 {
+                    Some(slice)
+                } else {
+                    None
+                }
             });
 
-            let (unlocked_ids, flat_vecs, dims) = self
+            for raw in topics {
+                let name = normalize_stream(raw, &merge_map);
+                if name.is_empty() || is_placeholder_topic(&name) || !seen.insert(name.clone()) {
+                    continue;
+                }
+                let src = effective_topic_source(raw, topic_sources, locked);
+                let weight: f32 = match src {
+                    TopicSource::Manual => 3.0,
+                    TopicSource::Imported => 2.0,
+                    TopicSource::Ai => 1.0,
+                };
+                *stream_counts.entry(name.clone()).or_insert(0) += 1;
+                if matches!(src, TopicSource::Manual | TopicSource::Imported) {
+                    *stream_locked_counts.entry(name.clone()).or_insert(0) += 1;
+                }
+                stream_members
+                    .entry(name.clone())
+                    .or_default()
+                    .push(note_idx);
+                if let Some(v) = row_vec_opt {
+                    let entry = stream_vec_sums
+                        .entry(name)
+                        .or_insert_with(|| (vec![0.0f32; dims], 0.0, 0));
+                    for (dst, &x) in entry.0.iter_mut().zip(v.iter()) {
+                        *dst += x * weight;
+                    }
+                    entry.1 += weight;
+                    entry.2 += 1;
+                }
+            }
+        }
+
+        // 将历史人工纠偏正样本也注入对应流质心（3x 权重），让用户过往纠偏在体检中真正生效
+        if dims > 0 && !store.corrections.is_empty() {
+            let corr_items: Vec<(String, String)> = store
+                .corrections
+                .iter()
+                .filter(|c| !c.topics.is_empty())
+                .map(|c| (format!("corr:{}", c.note_id), c.sample_text.clone()))
+                .collect();
+            let corr_vecs = self
                 .index
-                .extract_unlocked_vectors_for_clustering(self.embedder.as_ref())?;
-            let clusters = auto_cluster_vectors(
-                &flat_vecs,
-                dims,
-                unlocked_ids.len(),
-                self.embedder.clustering_threshold(),
-                15,
-                50,
-            );
+                .load_or_compute_auxiliary_vectors(&corr_items, self.embedder.as_ref(), false)
+                .unwrap_or_default();
+            for c in &store.corrections {
+                if c.topics.is_empty() {
+                    continue;
+                }
+                let key = format!("corr:{}", c.note_id);
+                let Some(cv) = corr_vecs.get(&key) else {
+                    continue;
+                };
+                if cv.len() != dims {
+                    continue;
+                }
+                for raw_t in &c.topics {
+                    let name = normalize_stream(raw_t, &merge_map);
+                    if name.is_empty() || is_placeholder_topic(&name) {
+                        continue;
+                    }
+                    let entry = stream_vec_sums
+                        .entry(name.clone())
+                        .or_insert_with(|| (vec![0.0f32; dims], 0.0, 0));
+                    for (dst, &x) in entry.0.iter_mut().zip(cv.iter()) {
+                        *dst += x * 3.0;
+                    }
+                    entry.1 += 3.0;
 
-            on_progress(ReclusterProgress {
-                stage: "naming".to_string(),
-                scanned: unlocked_ids.len(),
-                updated: 0,
-                total: scanned_notes,
-            });
+                    let corr_entry = stream_corr_sums
+                        .entry(name)
+                        .or_insert_with(|| (vec![0.0f32; dims], 0.0));
+                    for (dst, &x) in corr_entry.0.iter_mut().zip(cv.iter()) {
+                        *dst += x * 3.0;
+                    }
+                    corr_entry.1 += 3.0;
+                }
+            }
+        }
 
-            // 仅按所有簇的代表样本 ID 一次性批量从 SQLite 查 title + summary 命名
-            let mut rep_ids: Vec<String> = Vec::new();
-            let mut rep_seen = HashSet::new();
-            for cluster in &clusters {
-                for &idx in &cluster.representative_indices {
-                    if let Some(id) = unlocked_ids.get(idx) {
-                        if rep_seen.insert(id.as_str()) {
-                            rep_ids.push(id.clone());
+        // 判定健康流集合：
+        // 1) 用户置顶/锁定流；
+        // 2) 非泛词、非离线拼接、成员 >= 2 的成型流；
+        // 3) 带有明确编号或项目/客户专名的具体项目流（如「01 珂睿斯 AI 项目」），哪怕当前仅 1 篇也必须受保护，绝不误判为碎片噪声！
+        let mut healthy_streams: HashSet<String> = HashSet::new();
+        let mut stream_core_entity: HashMap<String, String> = HashMap::new();
+        let mut project_entity_streams: Vec<(String, String)> = Vec::new();
+        for s in &user_anchored_streams {
+            let name = normalize_stream(s, &merge_map);
+            if !name.is_empty() && !is_placeholder_topic(&name) {
+                healthy_streams.insert(name);
+            }
+        }
+        for (name, &cnt) in &stream_counts {
+            if let Some(core_ent) = extract_stream_core_entity(name) {
+                healthy_streams.insert(name.clone());
+                stream_core_entity.insert(name.clone(), core_ent.clone());
+                project_entity_streams.push((core_ent, name.clone()));
+            }
+            if !is_placeholder_topic(name)
+                && !is_offline_compound_topic_name(name)
+                && !is_generic_topic_name(name)
+                && cnt >= 2
+            {
+                healthy_streams.insert(name.clone());
+            }
+        }
+        project_entity_streams.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
+
+        // 计算健康流的「流名本身」向量（复用 auxiliary_embeddings 的 topic:{name} 缓存），用于识别黑洞大杂烩流与精准抽样代表标题
+        let topic_name_vecs: HashMap<String, Vec<f32>> = if dims > 0 && !healthy_streams.is_empty()
+        {
+            let name_items: Vec<(String, String)> = healthy_streams
+                .iter()
+                .map(|name| (format!("topic:{}", name), name.clone()))
+                .collect();
+            self.index
+                .load_or_compute_auxiliary_vectors(&name_items, self.embedder.as_ref(), false)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|(k, v)| {
+                    if v.len() == dims {
+                        k.strip_prefix("topic:").map(|name| (name.to_string(), v))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
+        // 计算健康流归一化质心，并对「高离散度、未锁定的黑洞大杂烩流」重构纯净核心质心，
+        // 避免历史错塞进去的杂文把大流质心稀释成万能吸尘器。
+        let mut healthy_centroids: HashMap<String, Vec<f32>> = HashMap::new();
+        // 黑洞/混杂大流 -> 流名语义警戒下限（低于该值说明与流名本身偏离显著，需送 LLM 复核）
+        let mut noisy_large_streams: HashMap<String, f64> = HashMap::new();
+        for name in &healthy_streams {
+            let mut raw_centroid_opt: Option<Vec<f32>> = None;
+            if let Some((sum_vec, total_w, _)) = stream_vec_sums.get(name) {
+                if *total_w > 0.0 {
+                    let mut c = sum_vec.clone();
+                    l2_normalize(&mut c);
+                    if dot_product(&c, &c) > 1e-10 {
+                        raw_centroid_opt = Some(c);
+                    }
+                }
+            }
+
+            let member_indices = stream_members.get(name).map(|v| v.as_slice()).unwrap_or(&[]);
+            let member_cnt = member_indices.len();
+            let locked_cnt = stream_locked_counts.get(name).copied().unwrap_or(0);
+
+            let mut final_centroid = raw_centroid_opt.clone();
+
+            if dims > 0
+                && cfg.audit_split_mixed_streams
+                && member_cnt >= 6
+                && !stream_core_entity.contains_key(name)
+                && locked_cnt * 3 < member_cnt
+            {
+                if let Some(name_vec) = topic_name_vecs.get(name) {
+                    let mut scored_members: Vec<(usize, bool, f64, f64)> = Vec::new();
+                    for &m_idx in member_indices {
+                        let m_row = &active_notes[m_idx];
+                        let is_user_src = matches!(
+                            effective_topic_source(name, &m_row.topic_sources, m_row.topics_locked),
+                            TopicSource::Manual | TopicSource::Imported
+                        );
+                        let Some(&row) = id_to_vec_row.get(&m_row.id) else {
+                            continue;
+                        };
+                        let nv = &vec_snapshot.data[row * dims..(row + 1) * dims];
+                        if dot_product(nv, nv) <= 1e-10 {
+                            continue;
+                        }
+                        let sim_name = dot_product(nv, name_vec);
+                        let sim_raw = raw_centroid_opt
+                            .as_ref()
+                            .map(|rc| dot_product(nv, rc))
+                            .unwrap_or(sim_name);
+                        scored_members.push((m_idx, is_user_src, sim_name, sim_raw));
+                    }
+
+                    if scored_members.len() >= 6 {
+                        let mut name_sims: Vec<f64> =
+                            scored_members.iter().map(|x| x.2).collect();
+                        name_sims.sort_by(|a, b| a.total_cmp(b));
+                        let n = name_sims.len();
+                        let q25 = name_sims[n / 4];
+                        let median = name_sims[n / 2];
+                        let q75 = name_sims[(n * 3) / 4];
+                        let avg_cohesion = scored_members.iter().map(|x| x.3).sum::<f64>()
+                            / (scored_members.len() as f64);
+
+                        // 流内对流名相似度明显分化，或整体凝聚度偏低 -> 判定为疑似黑洞混杂大流
+                        if (q75 - q25) >= 0.045 || avg_cohesion < cal.assign_threshold {
+                            // 仅取已锁定成员 + 纠偏正样本 + 与流名最贴合的前 50% 核心成员重铸纯净质心
+                            scored_members.sort_by(|a, b| b.2.total_cmp(&a.2));
+                            let core_keep = (scored_members.len() / 2).max(3);
+                            let mut pure_sum = vec![0.0f32; dims];
+                            let mut pure_w = 0.0f32;
+
+                            for (rank, &(m_idx, m_locked, _, _)) in
+                                scored_members.iter().enumerate()
+                            {
+                                if !m_locked && rank >= core_keep {
+                                    continue;
+                                }
+                                let w = if m_locked { 3.0 } else { 1.0 };
+                                let m_id = &active_notes[m_idx].id;
+                                if let Some(&row) = id_to_vec_row.get(m_id) {
+                                    let nv = &vec_snapshot.data[row * dims..(row + 1) * dims];
+                                    for (dst, &x) in pure_sum.iter_mut().zip(nv.iter()) {
+                                        *dst += x * w;
+                                    }
+                                    pure_w += w;
+                                }
+                            }
+                            if let Some((csum, cw)) = stream_corr_sums.get(name) {
+                                for (dst, &x) in pure_sum.iter_mut().zip(csum.iter()) {
+                                    *dst += x;
+                                }
+                                pure_w += *cw;
+                            }
+                            // 混入少量流名本身向量作为语义锚点，防止纯质心继续漂移
+                            for (dst, &x) in pure_sum.iter_mut().zip(name_vec.iter()) {
+                                *dst += x * 0.5;
+                            }
+                            pure_w += 0.5;
+
+                            if pure_w > 0.0 {
+                                l2_normalize(&mut pure_sum);
+                                if dot_product(&pure_sum, &pure_sum) > 1e-10 {
+                                    final_centroid = Some(pure_sum);
+                                }
+                            }
+                            let name_floor = (median - 0.015).max(cal.suspect_threshold);
+                            noisy_large_streams.insert(name.clone(), name_floor);
                         }
                     }
                 }
             }
-            let meta_samples = self.index.load_titles_and_summaries(&rep_ids)?;
 
-            let cluster_sample_texts: Vec<Vec<String>> = clusters
-                .iter()
-                .map(|cluster| {
-                    cluster
-                        .representative_indices
-                        .iter()
-                        .filter_map(|&idx| unlocked_ids.get(idx))
-                        .filter_map(|id| meta_samples.get(id))
-                        .map(|(title, summary)| {
-                            if summary.is_empty() || summary == title {
-                                title.clone()
-                            } else {
-                                format!("{} {}", title, summary)
-                            }
-                        })
-                        .collect()
-                })
-                .collect();
+            if let Some(c) = final_centroid {
+                healthy_centroids.insert(name.clone(), c);
+            }
+        }
 
-            // 若配置了 LLM，用单次批量请求为所有聚类簇起 2~6 字高层中文主题名；失败时平滑降级本地命名
-            let llm_names: Vec<Option<String>> = if let Some(client) =
-                cfg.and_then(LlmClient::from_config)
-            {
-                if clusters.is_empty() {
-                    Vec::new()
-                } else {
-                    let mut existing_streams: Vec<String> = Vec::new();
-                    if let Some(c) = cfg {
-                        existing_streams.extend(c.pinned_streams.iter().cloned());
-                    }
-                    if let Ok(overview) = self.list_taxonomy() {
-                        existing_streams
-                            .extend(overview.active_topics.into_iter().map(|t| t.name));
-                    }
-                    match client.name_clusters_batch(&cluster_sample_texts, &existing_streams) {
-                        Ok(names) => names,
-                        Err(err) => {
-                            eprintln!(
-                                "[mote] LLM batch cluster naming failed, falling back to local naming: {}",
-                                err
-                            );
-                            vec![None; clusters.len()]
+        // 若存在离线 `词1 · 词2` 拼接流且高度贴近某健康流，追加合并建议
+        for (name, &cnt) in &stream_counts {
+            if !is_offline_compound_topic_name(name) || healthy_streams.contains(name) {
+                continue;
+            }
+            if let Some((sum_vec, _, _)) = stream_vec_sums.get(name) {
+                let mut c = sum_vec.clone();
+                l2_normalize(&mut c);
+                let mut best_target: Option<(String, f64)> = None;
+                for (h_name, h_c) in &healthy_centroids {
+                    if h_c.len() == c.len() {
+                        let sim = dot_product(&c, h_c);
+                        if sim >= cal.assign_threshold
+                            && best_target.as_ref().map(|(_, s)| sim > *s).unwrap_or(true)
+                        {
+                            best_target = Some((h_name.clone(), sim));
                         }
                     }
                 }
+                if let Some((target, _)) = best_target {
+                    merge_map.insert(name.clone(), target.clone());
+                    stream_merges.push(StreamMergeProposal {
+                        from_topics: vec![name.clone()],
+                        target_topic: target,
+                        affected_count: cnt,
+                        reason: "离线拼接碎片流并入语义一致的健康流".to_string(),
+                        default_selected: true,
+                        proposal_kind: "compound".to_string(),
+                    });
+                }
+            }
+        }
+
+        // 计算单篇笔记相对某流的 Leave-One-Out 相似度（剥离自身向量防止 2~3 篇小流自相关失真）
+        let loo_similarity = |note_vec: &[f32], topic: &str, note_is_member: bool| -> Option<f64> {
+            let (sum_vec, total_w, member_cnt) = stream_vec_sums.get(topic)?;
+            if sum_vec.len() != note_vec.len() || *total_w <= 0.0 {
+                return None;
+            }
+            if note_is_member && *member_cnt >= 2 && *total_w > 1.05 {
+                let mut loo = sum_vec.clone();
+                for (dst, &x) in loo.iter_mut().zip(note_vec.iter()) {
+                    *dst -= x;
+                }
+                l2_normalize(&mut loo);
+                if dot_product(&loo, &loo) > 1e-10 {
+                    return Some(dot_product(note_vec, &loo));
+                }
+            }
+            healthy_centroids
+                .get(topic)
+                .map(|c| dot_product(note_vec, c))
+        };
+
+        // 为单篇笔记查最接近的 Top-K 健康流
+        let top_healthy_matches = |note_vec: &[f32], k: usize| -> Vec<(String, f64)> {
+            let mut scored: Vec<(String, f64)> = healthy_centroids
+                .iter()
+                .filter(|(_, c)| c.len() == note_vec.len())
+                .map(|(name, c)| (name.clone(), dot_product(note_vec, c)))
+                .collect();
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            scored.truncate(k);
+            scored
+        };
+
+        on_progress(ClassificationAuditProgress {
+            stage: "auditing".to_string(),
+            processed: 0,
+            total: total_notes,
+            message: "正在逐篇体检老文件分类健康度…".to_string(),
+        });
+
+        struct AuditCandidateDraft {
+            note_id: String,
+            title: String,
+            snippet: String,
+            llm_excerpt: String,
+            old_topics: Vec<String>,
+            local_new_topics: Vec<String>,
+            change_kind: AuditChangeKind,
+            local_reason: String,
+            diagnostic: String,
+            confidence: f64,
+            suggested_candidates: Vec<String>,
+            protected_topics: Vec<String>,
+            forbidden_topics: Vec<String>,
+            touches_imported: bool,
+            has_audio: bool,
+            needs_llm_review: bool,
+        }
+
+        let mut kept_count = 0usize;
+        let mut drafts: Vec<AuditCandidateDraft> = Vec::new();
+        // 记录原本就未分类、且初筛保持留白的活跃笔记，供阶段 5 待归类池聚团成流统一扫描
+        let mut uncategorized_stay_pool: Vec<(String, String, String, String, Vec<String>)> =
+            Vec::new();
+
+        for (idx, note_row) in active_notes.iter().enumerate() {
+            let id = &note_row.id;
+            let title = &note_row.title;
+            let summary = &note_row.summary;
+            let excerpt = &note_row.excerpt;
+            let raw_old_topics = &note_row.topics;
+            let topic_sources = &note_row.topic_sources;
+            let locked = &note_row.topics_locked;
+            let has_audio = note_row.has_audio;
+            if idx % 200 == 0 {
+                on_progress(ClassificationAuditProgress {
+                    stage: "auditing".to_string(),
+                    processed: idx,
+                    total: total_notes,
+                    message: format!("正在体检 {}/{} 篇笔记…", idx, total_notes),
+                });
+            }
+
+            let lower_text = format!("{}\n{}\n{}", title, summary, excerpt).to_lowercase();
+            let (kw_includes, kw_excludes) =
+                apply_keyword_rules(&lower_text, &store.keyword_rules, max_topics);
+
+            let mut forbidden_set: HashSet<String> = store
+                .note_rejected_topics
+                .get(id)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            for ex in &kw_excludes {
+                forbidden_set.insert(ex.clone());
+            }
+            let mut forbidden_vec: Vec<String> = forbidden_set.iter().cloned().collect();
+            forbidden_vec.sort();
+
+            // 规则 1：用户手动锁定的整篇笔记，除非在设置中明确开启「允许 AI 体检调整手动分类」，否则 100% 跳过不动
+            if *locked && !cfg.audit_allow_modify_manual {
+                continue;
+            }
+
+            // 按单个标签评估来源：Manual / Imported / Ai
+            let mut manual_protected: Vec<String> = Vec::new();
+            let mut imported_tags: HashSet<String> = HashSet::new();
+            for raw in raw_old_topics {
+                let norm = normalize_stream(raw, &merge_map);
+                if norm.is_empty() {
+                    continue;
+                }
+                let src = effective_topic_source(raw, topic_sources, *locked);
+                match src {
+                    TopicSource::Manual => {
+                        if !cfg.audit_allow_modify_manual && !manual_protected.contains(&norm) {
+                            manual_protected.push(norm);
+                        }
+                    }
+                    TopicSource::Imported => {
+                        if cfg.audit_treat_imported_as_manual {
+                            if !manual_protected.contains(&norm) {
+                                manual_protected.push(norm);
+                            }
+                        } else {
+                            imported_tags.insert(norm);
+                        }
+                    }
+                    TopicSource::Ai => {}
+                }
+            }
+
+            // 确定性关键词 Include 规则命中项（排除被禁流）
+            let mut forced_kw_includes: Vec<String> = Vec::new();
+            for k in &kw_includes {
+                let norm_k = normalize_stream(k, &merge_map);
+                if !norm_k.is_empty()
+                    && !forbidden_set.contains(&norm_k)
+                    && !forced_kw_includes.contains(&norm_k)
+                {
+                    forced_kw_includes.push(norm_k);
+                }
+            }
+            let mut protected_topics: Vec<String> = manual_protected.clone();
+            for k in &forced_kw_includes {
+                if !protected_topics.contains(k) {
+                    protected_topics.push(k.clone());
+                }
+            }
+
+            let note_vec_opt = id_to_vec_row.get(id).and_then(|&row| {
+                if dims == 0 {
+                    return None;
+                }
+                let slice = &vec_snapshot.data[row * dims..(row + 1) * dims];
+                if dot_product(slice, slice) > 1e-10 {
+                    Some(slice)
+                } else {
+                    None
+                }
+            });
+            let snippet = if summary.trim().is_empty() {
+                title.clone()
             } else {
-                vec![None; clusters.len()]
+                truncate_chars(summary.trim(), 90)
+            };
+            let llm_excerpt = if excerpt.trim().is_empty() {
+                snippet.clone()
+            } else {
+                truncate_chars(excerpt.trim(), 320)
             };
 
-            let mut auto_assignments: HashMap<String, Vec<String>> = HashMap::new();
-            for (cluster_idx, cluster) in clusters.iter().enumerate() {
-                let sample_texts = &cluster_sample_texts[cluster_idx];
-                let cluster_name = llm_names
-                    .get(cluster_idx)
-                    .and_then(|opt| opt.clone())
-                    .unwrap_or_else(|| {
-                        let sample_refs: Vec<&str> =
-                            sample_texts.iter().map(|s| s.as_str()).collect();
-                        name_cluster_from_samples(&sample_refs)
+            let top_matches: Vec<(String, f64)> = note_vec_opt
+                .map(|v| top_healthy_matches(v, 4))
+                .unwrap_or_default();
+            let mut suggested_names: Vec<String> =
+                top_matches.iter().map(|(n, _)| n.clone()).collect();
+            suggested_names.retain(|n| !forbidden_set.contains(n));
+
+            // 跨流项目专名探测（辅助新建/捞回具体项目）
+            let mut matched_project_streams: Vec<(String, String)> = Vec::new();
+            for (core_ent, proj_stream) in &project_entity_streams {
+                if !forbidden_set.contains(proj_stream)
+                    && contains_term_smart(&lower_text, core_ent)
+                    && !matched_project_streams
+                        .iter()
+                        .any(|(_, s)| s == proj_stream)
+                {
+                    matched_project_streams.push((core_ent.clone(), proj_stream.clone()));
+                }
+            }
+            for (_, proj_stream) in matched_project_streams.iter().rev() {
+                suggested_names.retain(|n| n != proj_stream);
+                suggested_names.insert(0, proj_stream.clone());
+            }
+            for k in forced_kw_includes.iter().rev() {
+                suggested_names.retain(|n| n != k);
+                suggested_names.insert(0, k.clone());
+            }
+            suggested_names.truncate(5);
+
+            // 场景 A：当前未分类老笔记
+            if raw_old_topics.is_empty() {
+                if !forced_kw_includes.is_empty() {
+                    drafts.push(AuditCandidateDraft {
+                        note_id: id.clone(),
+                        title: title.clone(),
+                        snippet,
+                        llm_excerpt,
+                        old_topics: Vec::new(),
+                        local_new_topics: forced_kw_includes.clone(),
+                        change_kind: AuditChangeKind::AssignUncategorized,
+                        local_reason: format!(
+                            "命中自定义关键词规则，归入「{}」",
+                            forced_kw_includes.join("、")
+                        ),
+                        diagnostic: "命中用户自定义关键词归类规则".to_string(),
+                        confidence: 0.98,
+                        suggested_candidates: suggested_names,
+                        protected_topics,
+                        forbidden_topics: forbidden_vec,
+                        touches_imported: false,
+                        has_audio,
+                        needs_llm_review: false,
                     });
-                let normalized = normalize_topics(&[cluster_name], &store);
-                if normalized.is_empty() {
                     continue;
                 }
-                for &idx in &cluster.member_indices {
-                    if let Some(id) = unlocked_ids.get(idx) {
-                        auto_assignments.insert(id.clone(), normalized.clone());
+
+                // 极短随手记直接归入「随手记」（仅无录音纯文本，含音频/逐字稿绝不归入随手记）
+                if !has_audio
+                    && cfg.short_note_fallback_mode != "uncategorized"
+                    && !forbidden_set.contains("随手记")
+                    && is_short_casual_note(title, &llm_excerpt)
+                {
+                    drafts.push(AuditCandidateDraft {
+                        note_id: id.clone(),
+                        title: title.clone(),
+                        snippet,
+                        llm_excerpt,
+                        old_topics: Vec::new(),
+                        local_new_topics: vec!["随手记".to_string()],
+                        change_kind: AuditChangeKind::AssignUncategorized,
+                        local_reason: "极短随手记，归入「随手记」".to_string(),
+                        diagnostic: "极短未分类随手记，建议归入「随手记」".to_string(),
+                        confidence: 0.85,
+                        suggested_candidates: suggested_names,
+                        protected_topics,
+                        forbidden_topics: forbidden_vec,
+                        touches_imported: false,
+                        has_audio,
+                        needs_llm_review: llm_client.is_some(),
+                    });
+                    continue;
+                }
+
+                // 先检查正文/标题是否通过词边界显式提及健康流或具体项目专名
+                let mut direct_hits: Vec<String> = Vec::new();
+                for (_, proj_stream) in &matched_project_streams {
+                    if !direct_hits.contains(proj_stream) {
+                        direct_hits.push(proj_stream.clone());
                     }
+                }
+                for h_name in &healthy_streams {
+                    if direct_hits.len() >= 2 {
+                        break;
+                    }
+                    if h_name.chars().count() >= 2
+                        && !forbidden_set.contains(h_name)
+                        && contains_term_smart(&lower_text, h_name)
+                        && !direct_hits.contains(h_name)
+                    {
+                        direct_hits.push(h_name.clone());
+                    }
+                }
+                if !direct_hits.is_empty() {
+                    direct_hits.sort();
+                    direct_hits.truncate(max_topics);
+                    drafts.push(AuditCandidateDraft {
+                        note_id: id.clone(),
+                        title: title.clone(),
+                        snippet,
+                        llm_excerpt,
+                        old_topics: Vec::new(),
+                        local_new_topics: direct_hits.clone(),
+                        change_kind: AuditChangeKind::AssignUncategorized,
+                        local_reason: format!("内容明确提及健康流「{}」", direct_hits.join("、")),
+                        diagnostic: "未分类笔记，标题/正文直接提及已有瀑布流".to_string(),
+                        confidence: 0.88,
+                        suggested_candidates: suggested_names,
+                        protected_topics,
+                        forbidden_topics: forbidden_vec,
+                        touches_imported: false,
+                        has_audio,
+                        needs_llm_review: llm_client.is_some(),
+                    });
+                    continue;
+                }
+
+                if let Some((best_name, best_sim)) = top_matches
+                    .iter()
+                    .find(|(n, _)| !forbidden_set.contains(n))
+                {
+                    let second_sim = top_matches.get(1).map(|x| x.1).unwrap_or(0.0);
+                    let strong_semantic = *best_sim >= cal.assign_threshold
+                        && (*best_sim - second_sim >= cal.margin * 0.6
+                            || *best_sim >= cal.assign_threshold + 0.08);
+                    if strong_semantic {
+                        drafts.push(AuditCandidateDraft {
+                            note_id: id.clone(),
+                            title: title.clone(),
+                            snippet,
+                            llm_excerpt,
+                            old_topics: Vec::new(),
+                            local_new_topics: vec![best_name.clone()],
+                            change_kind: AuditChangeKind::AssignUncategorized,
+                            local_reason: format!(
+                                "未分类笔记与「{}」语义高度匹配（{:.0}%）",
+                                best_name,
+                                best_sim * 100.0
+                            ),
+                            diagnostic: format!("未分类笔记，语义高度接近「{}」", best_name),
+                            confidence: (*best_sim).clamp(0.5, 0.96),
+                            suggested_candidates: suggested_names,
+                            protected_topics,
+                            forbidden_topics: forbidden_vec,
+                            touches_imported: false,
+                            has_audio,
+                            needs_llm_review: llm_client.is_some(),
+                        });
+                        continue;
+                    } else if llm_client.is_some()
+                        && title.chars().filter(|c| !c.is_whitespace()).count() >= 4
+                    {
+                        drafts.push(AuditCandidateDraft {
+                            note_id: id.clone(),
+                            title: title.clone(),
+                            snippet,
+                            llm_excerpt,
+                            old_topics: Vec::new(),
+                            local_new_topics: Vec::new(),
+                            change_kind: AuditChangeKind::AssignUncategorized,
+                            local_reason: "待复核未分类笔记".to_string(),
+                            diagnostic: format!(
+                                "未分类笔记，近邻为「{}」，请判断是否归入已有流或新建清晰瀑布流",
+                                best_name
+                            ),
+                            confidence: *best_sim,
+                            suggested_candidates: suggested_names,
+                            protected_topics,
+                            forbidden_topics: forbidden_vec,
+                            touches_imported: false,
+                            has_audio,
+                            needs_llm_review: true,
+                        });
+                        continue;
+                    }
+                }
+                uncategorized_stay_pool.push((
+                    id.clone(),
+                    title.clone(),
+                    snippet,
+                    llm_excerpt,
+                    forbidden_vec,
+                ));
+                kept_count += 1;
+                continue;
+            }
+
+            // 场景 B：已有分类的老笔记 —— 按单标签来源分级保护 + 确定性关键词规则 + 语义健康度体检
+            let mut merged_topics: Vec<String> = Vec::new();
+            let mut seen_merged: HashSet<String> = HashSet::new();
+            let mut has_merge_rename = false;
+            for raw in raw_old_topics {
+                let norm = normalize_stream(raw, &merge_map);
+                if norm != raw.trim() {
+                    has_merge_rename = true;
+                }
+                if !norm.is_empty() && seen_merged.insert(norm.clone()) {
+                    merged_topics.push(norm);
                 }
             }
 
-            if !auto_assignments.is_empty() {
-                let assigned_ids: Vec<String> = auto_assignments.keys().cloned().collect();
-                let current_topics = self.index.load_topics_by_ids(&assigned_ids)?;
-                for (id, new_topics) in auto_assignments {
-                    let old_topics = current_topics.get(&id).cloned().unwrap_or_default();
-                    if new_topics != old_topics {
-                        to_update.push((id, new_topics));
-                    }
+            // 确定性关键词规则是否产生必须变更（新增 Include 或移除非手动的 Exclude）
+            let missing_kw_includes: Vec<String> = forced_kw_includes
+                .iter()
+                .filter(|k| !merged_topics.iter().any(|t| t == *k))
+                .cloned()
+                .collect();
+            let kw_excluded_current: Vec<String> = merged_topics
+                .iter()
+                .filter(|t| {
+                    forbidden_set.contains(*t) && !manual_protected.iter().any(|m| m == *t)
+                })
+                .cloned()
+                .collect();
+
+            let missing_project_streams: Vec<(String, String)> = matched_project_streams
+                .iter()
+                .filter(|(_, proj_stream)| !merged_topics.iter().any(|t| t == proj_stream))
+                .cloned()
+                .collect();
+
+            let mut healthy_kept: Vec<String> = Vec::new();
+            let mut suspect_tags: Vec<(String, String, bool)> = Vec::new(); // (tag, diagnostic, llm_only_suspect)
+            let mut noise_tags: Vec<String> = Vec::new();
+            let mut touches_imported = false;
+
+            let best_alt = top_matches
+                .iter()
+                .find(|(n, _)| !forbidden_set.contains(n))
+                .cloned();
+
+            for tag in &merged_topics {
+                // 优先级 1：用户手动标签（未开修改开关）绝对保护，绝不动
+                if manual_protected.iter().any(|m| m == tag) {
+                    healthy_kept.push(tag.clone());
+                    continue;
                 }
-            }
-        } else {
-            let alias_keys: Vec<String> = store.aliases.keys().cloned().collect();
-            let candidate_ids = self.index.find_note_ids_by_topics(&alias_keys, true)?;
-            if !candidate_ids.is_empty() {
-                let current_topics = self.index.load_topics_by_ids(&candidate_ids)?;
-                for id in candidate_ids {
-                    let old_topics = current_topics.get(&id).cloned().unwrap_or_default();
-                    let new_topics = normalize_topics(&old_topics, &store);
-                    if new_topics != old_topics {
-                        to_update.push((id, new_topics));
+
+                // 优先级 2：确定性关键词排除规则或该篇负样本命中 -> 强制移出
+                if kw_excluded_current.iter().any(|e| e == tag) {
+                    if imported_tags.contains(tag) {
+                        touches_imported = true;
                     }
+                    suspect_tags.push((
+                        tag.clone(),
+                        format!("命中排除规则或历史负样本，移出「{}」", tag),
+                        false,
+                    ));
+                    continue;
                 }
-            }
-        }
 
-        // 每批 200 篇并发读盘（单篇持 note 分段写锁重读最新正文，绝不覆盖用户并发编辑）+ write_atomic_fast + sync_dir + 批量提交 SQLite
-        let total_updates = to_update.len();
-        let mut updated_notes = 0usize;
+                let is_imported = imported_tags.contains(tag);
 
-        on_progress(ReclusterProgress {
-            stage: "writing".to_string(),
-            scanned: scanned_notes,
-            updated: 0,
-            total: total_updates,
-        });
+                if !healthy_streams.contains(tag) {
+                    if is_imported {
+                        // 导入来源标签默认保留，不因仅 1 篇判为碎片噪声
+                        healthy_kept.push(tag.clone());
+                    } else {
+                        noise_tags.push(tag.clone());
+                    }
+                    continue;
+                }
 
-        // 每批 2000 篇：多核并发读盘 + 快速原地重写 topics/version（免除 9,700 次 serde_yaml 全量解析序列化）
-        // + 有界并发（最多 4 线程，规避 APFS 高并发同目录锁争用）+ 全部写完统一 sync_dir 一次。
-        const RECLUSTER_BATCH: usize = 2000;
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(1, 4))
-            .unwrap_or(4);
-        let notes_dir_owned = self.notes_dir();
-        let notes_dir_ref = notes_dir_owned.as_path();
-        let canon_root_ref = self.canon_root.as_path();
-        let notes_dir_canon_ref = self.notes_dir_canon.as_path();
-        let suppressed_ref = self.suppressed_watcher_hashes.as_ref();
+                // 保护通道 1：正文/标题通过词边界显式提及流名、核心项目专名或已沉淀关键词；
+                // 或该流是仅 1~2 篇的具体项目/客户流
+                let direct_mention = tag.chars().count() >= 2 && contains_term_smart(&lower_text, tag);
+                let core_ent_mention = stream_core_entity
+                    .get(tag)
+                    .map(|ent| contains_term_smart(&lower_text, ent))
+                    .unwrap_or(false);
+                let small_specific_project = stream_core_entity.contains_key(tag)
+                    && stream_counts.get(tag).copied().unwrap_or(0) <= 2;
+                let kw_mention = store
+                    .topic_keywords
+                    .get(tag)
+                    .map(|kws| kws.iter().any(|kw| contains_term_smart(&lower_text, kw)))
+                    .unwrap_or(false);
+                if direct_mention || core_ent_mention || kw_mention || small_specific_project {
+                    healthy_kept.push(tag.clone());
+                    continue;
+                }
 
-        for batch in to_update.chunks(RECLUSTER_BATCH) {
-            let batch_updates: Vec<(String, Vec<String>, bool, u64, String)> =
-                if batch.len() >= 32 && workers > 1 {
-                    let sub_size = (batch.len() + workers - 1) / workers;
-                    std::thread::scope(|scope| {
-                        let mut handles = Vec::new();
-                        for sub in batch.chunks(sub_size) {
-                            handles.push(scope.spawn(move || -> Result<Vec<(String, Vec<String>, bool, u64, String)>> {
-                                let mut local_out = Vec::with_capacity(sub.len());
-                                for (id, new_topics) in sub {
-                                    if let Some(item) = Self::apply_recluster_topic_to_note_static(
-                                        notes_dir_ref,
-                                        canon_root_ref,
-                                        notes_dir_canon_ref,
-                                        suppressed_ref,
-                                        id,
-                                        new_topics,
-                                    )? {
-                                        local_out.push(item);
-                                    }
-                                }
-                                Ok(local_out)
-                            }));
+                // 极短随手记检查：仅无录音纯文本，含音频/逐字稿绝不改归「随手记」
+                if !has_audio
+                    && !is_imported
+                    && tag != "随手记"
+                    && cfg.short_note_fallback_mode != "uncategorized"
+                    && !forbidden_set.contains("随手记")
+                    && llm_client.is_some()
+                    && is_short_casual_note(title, &llm_excerpt)
+                {
+                    suspect_tags.push((
+                        tag.clone(),
+                        format!("内容极短似随手记，核实是否应从「{}」改归「随手记」", tag),
+                        true,
+                    ));
+                    continue;
+                }
+
+                // 保护通道 2：质心与流名双重语义体检
+                if let Some(nv) = note_vec_opt {
+                    let is_noisy_large = noisy_large_streams.get(tag).copied();
+                    let sim_self_opt = if is_noisy_large.is_some() {
+                        healthy_centroids.get(tag).map(|c| dot_product(nv, c))
+                    } else {
+                        loo_similarity(nv, tag, true)
+                    };
+
+                    if let Some(sim_self) = sim_self_opt {
+                        let much_better_alt = best_alt.as_ref().filter(|(alt_name, alt_sim)| {
+                            alt_name != tag
+                                && !merged_topics.iter().any(|t| t == alt_name)
+                                && *alt_sim >= cal.assign_threshold
+                                && (*alt_sim - sim_self) >= cal.margin
+                        });
+                        if let Some((alt_name, alt_sim)) = much_better_alt {
+                            if is_imported {
+                                touches_imported = true;
+                            }
+                            suspect_tags.push((
+                                tag.clone(),
+                                format!(
+                                    "与当前流「{}」偏离（{:.0}%），更契合「{}」（{:.0}%）",
+                                    tag,
+                                    sim_self * 100.0,
+                                    alt_name,
+                                    alt_sim * 100.0
+                                ),
+                                false,
+                            ));
+                            continue;
                         }
-                        let mut combined = Vec::with_capacity(batch.len());
-                        for h in handles {
-                            match h.join() {
-                                Ok(Ok(part)) => combined.extend(part),
-                                Ok(Err(e)) => return Err(e),
-                                Err(_) => {
-                                    return Err(MoteError::Config(
-                                        "recluster worker thread panicked".to_string(),
-                                    ));
+
+                        if sim_self < cal.suspect_threshold {
+                            if is_imported {
+                                touches_imported = true;
+                            }
+                            suspect_tags.push((
+                                tag.clone(),
+                                format!(
+                                    "与当前流「{}」内容相关性极低（{:.0}%）",
+                                    tag,
+                                    sim_self * 100.0
+                                ),
+                                false,
+                            ));
+                            continue;
+                        }
+
+                        // 黑洞混杂大流专属校验（仅针对非导入的 AI 标签）：
+                        // 当成员数 <= 80 且有云端 LLM 时，把未直接提及流名的 AI 成员全量送 LLM 彻底拆清；
+                        // 超过 80 篇的大流则按流名相似度下限筛选离群项，兼顾万篇规模耗时。
+                        if !is_imported {
+                            if let Some(name_floor) = is_noisy_large {
+                                if llm_client.is_some() && cfg.audit_split_mixed_streams {
+                                    let stream_size = stream_counts.get(tag).copied().unwrap_or(0);
+                                    let sim_name = topic_name_vecs
+                                        .get(tag)
+                                        .map(|nv_name| dot_product(nv, nv_name))
+                                        .unwrap_or(sim_self);
+                                    if stream_size <= 80
+                                        || sim_name < name_floor
+                                        || sim_self < cal.stay_threshold
+                                    {
+                                        suspect_tags.push((
+                                            tag.clone(),
+                                            format!(
+                                                "所在大流「{}」较混杂，请核实本笔记是否真正属于「{}」（若属独立客户/项目/CRM产品/工具请拆出或建新流）",
+                                                tag, tag
+                                            ),
+                                            true,
+                                        ));
+                                        continue;
+                                    }
                                 }
                             }
                         }
-                        Ok(combined)
-                    })?
-                } else {
-                    let mut local_out = Vec::with_capacity(batch.len());
-                    for (id, new_topics) in batch {
-                        if let Some(item) = Self::apply_recluster_topic_to_note_static(
-                            notes_dir_ref,
-                            canon_root_ref,
-                            notes_dir_canon_ref,
-                            suppressed_ref,
-                            id,
-                            new_topics,
-                        )? {
-                            local_out.push(item);
-                        }
                     }
-                    local_out
-                };
+                }
 
-            if !batch_updates.is_empty() {
-                self.index.update_notes_topics_batch(&batch_updates)?;
-                updated_notes += batch_updates.len();
+                // 轻度灰区：遵循「对的不动、宁稳勿乱」，保守保留
+                healthy_kept.push(tag.clone());
             }
 
-            on_progress(ReclusterProgress {
-                stage: "writing".to_string(),
-                scanned: scanned_notes,
-                updated: updated_notes,
-                total: total_updates,
+            // 命中确定性关键词 Include 规则（且尚未挂上），立即生成变更（优先于一切 AI 猜测）
+            if suspect_tags.is_empty() && noise_tags.is_empty() && !missing_kw_includes.is_empty() {
+                let mut local_next = merged_topics.clone();
+                for k in &missing_kw_includes {
+                    if !local_next.contains(k) {
+                        local_next.insert(0, k.clone());
+                    }
+                }
+                local_next.truncate(max_topics);
+                drafts.push(AuditCandidateDraft {
+                    note_id: id.clone(),
+                    title: title.clone(),
+                    snippet,
+                    llm_excerpt,
+                    old_topics: raw_old_topics.clone(),
+                    local_new_topics: local_next,
+                    change_kind: AuditChangeKind::FixMisplaced,
+                    local_reason: format!(
+                        "命中自定义关键词规则，补充归入「{}」",
+                        missing_kw_includes.join("、")
+                    ),
+                    diagnostic: format!(
+                        "命中用户自定义关键词规则，必须归入「{}」",
+                        missing_kw_includes.join("、")
+                    ),
+                    confidence: 0.98,
+                    suggested_candidates: suggested_names,
+                    protected_topics,
+                    forbidden_topics: forbidden_vec,
+                    touches_imported,
+                    has_audio,
+                    needs_llm_review: false,
+                });
+                continue;
+            }
+
+            // 若当前标签都未触发噪声/错配，但正文明确提及另一个具体项目流，发起跨流项目归拢复核
+            if suspect_tags.is_empty() && noise_tags.is_empty() && !missing_project_streams.is_empty()
+            {
+                let (core_ent, proj_stream) = &missing_project_streams[0];
+                let mut local_next = merged_topics.clone();
+                if !local_next.contains(proj_stream) {
+                    if local_next.len() >= max_topics {
+                        local_next.pop();
+                    }
+                    local_next.insert(0, proj_stream.clone());
+                }
+                local_next.truncate(max_topics);
+                drafts.push(AuditCandidateDraft {
+                    note_id: id.clone(),
+                    title: title.clone(),
+                    snippet,
+                    llm_excerpt,
+                    old_topics: raw_old_topics.clone(),
+                    local_new_topics: local_next,
+                    change_kind: AuditChangeKind::FixMisplaced,
+                    local_reason: format!(
+                        "内容明确提及「{}」，建议归拢至项目流「{}」",
+                        core_ent, proj_stream
+                    ),
+                    diagnostic: format!(
+                        "标题/正文明确提及已有项目流「{}」（关键词「{}」），请确认是否改归该项目流",
+                        proj_stream, core_ent
+                    ),
+                    confidence: 0.88,
+                    suggested_candidates: suggested_names,
+                    protected_topics,
+                    forbidden_topics: forbidden_vec,
+                    touches_imported,
+                    has_audio,
+                    needs_llm_review: llm_client.is_some(),
+                });
+                continue;
+            }
+
+            // 全部标签均健康：
+            // 1) 若属于历史多流旧笔记（> 1 个流），按单流极简原则提出收敛为唯一主瀑布流的建议；
+            // 2) 若仅需流名同义归一化，输出 MergeStream；
+            // 3) 否则 100% 保持不动（Stay）！
+            if suspect_tags.is_empty() && noise_tags.is_empty() {
+                if merged_topics.len() > max_topics {
+                    // 挑选唯一主瀑布流：受保护手动流优先 > 关键词规则流 > 语义匹配度最高/原主流
+                    let primary = manual_protected
+                        .first()
+                        .cloned()
+                        .or_else(|| forced_kw_includes.first().cloned())
+                        .or_else(|| {
+                            if let Some(nv) = note_vec_opt {
+                                merged_topics
+                                    .iter()
+                                    .max_by(|a, b| {
+                                        let sa = loo_similarity(nv, a, true).unwrap_or(-1.0);
+                                        let sb = loo_similarity(nv, b, true).unwrap_or(-1.0);
+                                        sa.total_cmp(&sb)
+                                    })
+                                    .cloned()
+                            } else {
+                                merged_topics.first().cloned()
+                            }
+                        })
+                        .unwrap_or_else(|| merged_topics[0].clone());
+                    let dropped: Vec<String> = merged_topics
+                        .iter()
+                        .filter(|t| *t != &primary)
+                        .cloned()
+                        .collect();
+                    let dropped_touches_imported =
+                        dropped.iter().any(|t| imported_tags.contains(t));
+                    let local_next = vec![primary.clone()];
+                    drafts.push(AuditCandidateDraft {
+                        note_id: id.clone(),
+                        title: title.clone(),
+                        snippet,
+                        llm_excerpt,
+                        old_topics: raw_old_topics.clone(),
+                        local_new_topics: local_next,
+                        change_kind: AuditChangeKind::RemoveNoiseTag,
+                        local_reason: format!(
+                            "按单流原则收敛为主瀑布流「{}」，移出多余流「{}」",
+                            primary,
+                            dropped.join("、")
+                        ),
+                        diagnostic: format!(
+                            "历史多流笔记包含「{}」，请按单流原则仅保留 1 个最核心主瀑布流",
+                            merged_topics.join("、")
+                        ),
+                        confidence: 0.86,
+                        suggested_candidates: suggested_names,
+                        protected_topics,
+                        forbidden_topics: forbidden_vec,
+                        touches_imported: touches_imported || dropped_touches_imported,
+                        has_audio,
+                        needs_llm_review: llm_client.is_some() && manual_protected.is_empty(),
+                    });
+                } else if has_merge_rename && merged_topics != *raw_old_topics {
+                    drafts.push(AuditCandidateDraft {
+                        note_id: id.clone(),
+                        title: title.clone(),
+                        snippet,
+                        llm_excerpt,
+                        old_topics: raw_old_topics.clone(),
+                        local_new_topics: merged_topics,
+                        change_kind: AuditChangeKind::MergeStream,
+                        local_reason: "同义/碎片瀑布流名称归一化合并".to_string(),
+                        diagnostic: "仅流名同义归一化".to_string(),
+                        confidence: 0.95,
+                        suggested_candidates: suggested_names,
+                        protected_topics,
+                        forbidden_topics: forbidden_vec,
+                        touches_imported: false,
+                        has_audio,
+                        needs_llm_review: false,
+                    });
+                } else {
+                    kept_count += 1;
+                }
+                continue;
+            }
+
+            // 存在错配标签或噪声碎片标签 -> 构造本地候选修复方案并送 LLM 精审
+            let all_suspects_llm_only = noise_tags.is_empty()
+                && missing_kw_includes.is_empty()
+                && kw_excluded_current.is_empty()
+                && !suspect_tags.is_empty()
+                && suspect_tags.iter().all(|s| s.2);
+            let mut local_next = healthy_kept.clone();
+            for k in &missing_kw_includes {
+                if !local_next.contains(k) {
+                    local_next.insert(0, k.clone());
+                }
+            }
+
+            let (kind, reason, diag, conf) = if all_suspects_llm_only
+                && missing_project_streams.is_empty()
+            {
+                local_next = raw_old_topics.clone();
+                let d = suspect_tags
+                    .first()
+                    .map(|(_, why, _)| why.clone())
+                    .unwrap_or_else(|| "所在大流较混杂，待核实是否匹配".to_string());
+                (
+                    AuditChangeKind::FixMisplaced,
+                    "待云端复核是否错归大流".to_string(),
+                    d,
+                    0.70,
+                )
+            } else if !missing_project_streams.is_empty() && healthy_kept.is_empty() {
+                let (core_ent, proj_stream) = &missing_project_streams[0];
+                if !local_next.contains(proj_stream) {
+                    local_next.push(proj_stream.clone());
+                }
+                let r = format!(
+                    "内容明确提及「{}」，纠正归入项目流「{}」",
+                    core_ent, proj_stream
+                );
+                let d = format!(
+                    "原分类偏离，且正文明确提及已有项目流「{}」（关键词「{}」）",
+                    proj_stream, core_ent
+                );
+                (AuditChangeKind::FixMisplaced, r, d, 0.90)
+            } else if !healthy_kept.is_empty() {
+                let bad_names: Vec<String> = suspect_tags
+                    .iter()
+                    .map(|(t, _, _)| t.clone())
+                    .chain(noise_tags.iter().cloned())
+                    .collect();
+                let r = if !suspect_tags.is_empty() {
+                    format!("保留匹配流，移除不相关的副流「{}」", bad_names.join("、"))
+                } else {
+                    format!("清理碎片/泛词副流「{}」", bad_names.join("、"))
+                };
+                let d = suspect_tags
+                    .first()
+                    .map(|(_, why, _)| why.clone())
+                    .unwrap_or_else(|| format!("包含非健康碎片副流「{}」", bad_names.join("、")));
+                (AuditChangeKind::RemoveNoiseTag, r, d, 0.82)
+            } else if let Some((alt_name, alt_sim)) = best_alt
+                .as_ref()
+                .filter(|(n, s)| *s >= cal.assign_threshold && !raw_old_topics.iter().any(|old| old == n))
+            {
+                if !local_next.contains(alt_name) {
+                    local_next.push(alt_name.clone());
+                }
+                let r = format!(
+                    "原分类与内容不匹配，纠正归入「{}」（{:.0}%）",
+                    alt_name,
+                    alt_sim * 100.0
+                );
+                let d = suspect_tags
+                    .first()
+                    .map(|(_, why, _)| why.clone())
+                    .unwrap_or_else(|| format!("原分类为碎片/泛词流，语义高度匹配「{}」", alt_name));
+                (
+                    AuditChangeKind::FixMisplaced,
+                    r,
+                    d,
+                    (*alt_sim).clamp(0.65, 0.95),
+                )
+            } else if !noise_tags.is_empty() {
+                let r = format!(
+                    "清理无效碎片/泛词流「{}」，暂留「全部」等待同类积累",
+                    noise_tags.join("、")
+                );
+                let d = format!("当前仅挂碎片/泛词流「{}」", noise_tags.join("、"));
+                (AuditChangeKind::RemoveNoiseTag, r, d, 0.72)
+            } else {
+                let d = suspect_tags
+                    .first()
+                    .map(|(_, why, _)| why.clone())
+                    .unwrap_or_else(|| "与当前分类相关性偏低".to_string());
+                let r = format!("移除明显不匹配的错分类「{}」", raw_old_topics.join("、"));
+                (AuditChangeKind::FixMisplaced, r, d, 0.65)
+            };
+
+            local_next.truncate(max_topics);
+
+            drafts.push(AuditCandidateDraft {
+                note_id: id.clone(),
+                title: title.clone(),
+                snippet,
+                llm_excerpt,
+                old_topics: raw_old_topics.clone(),
+                local_new_topics: local_next,
+                change_kind: kind,
+                local_reason: reason,
+                diagnostic: diag,
+                confidence: conf,
+                suggested_candidates: suggested_names,
+                protected_topics,
+                forbidden_topics: forbidden_vec,
+                touches_imported,
+                has_audio,
+                needs_llm_review: llm_client.is_some(),
             });
         }
 
-        if updated_notes > 0 {
-            sync_dir(&self.notes_dir());
+        // 4. 若配置云端 LLM，对筛出的可疑项分批精准复核（上限 150 篇，与新笔记共享同一四分支规则内核）
+        let mut used_llm = false;
+        let mut llm_decision_map: HashMap<String, crate::llm::AuditLlmDecision> = HashMap::new();
+        let mut healthy_ctx_for_stage5: Vec<CandidateStreamContext> = Vec::new();
+        if let Some(client) = llm_client.as_ref() {
+            let mut review_indices: Vec<usize> = drafts
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| d.needs_llm_review)
+                .map(|(i, _)| i)
+                .collect();
+            review_indices.sort_by_key(|&i| match drafts[i].change_kind {
+                AuditChangeKind::FixMisplaced => 0u8,
+                AuditChangeKind::RemoveNoiseTag => 1u8,
+                AuditChangeKind::AssignUncategorized => 2u8,
+                AuditChangeKind::MergeStream => 3u8,
+            });
+            review_indices.truncate(150);
+
+            let mut healthy_list: Vec<String> = healthy_streams.iter().cloned().collect();
+            healthy_list.sort_by(|a, b| {
+                pinned_set
+                    .contains(b)
+                    .cmp(&pinned_set.contains(a))
+                    .then_with(|| {
+                        store
+                            .stream_descriptions
+                            .contains_key(b)
+                            .cmp(&store.stream_descriptions.contains_key(a))
+                    })
+                    .then_with(|| {
+                        stream_core_entity
+                            .contains_key(b)
+                            .cmp(&stream_core_entity.contains_key(a))
+                    })
+                    .then_with(|| {
+                        stream_counts
+                            .get(b)
+                            .copied()
+                            .unwrap_or(0)
+                            .cmp(&stream_counts.get(a).copied().unwrap_or(0))
+                    })
+                    .then_with(|| a.cmp(b))
+            });
+            healthy_list.truncate(40);
+
+            let pick_pure_sample_titles = |stream_name: &str| -> Vec<String> {
+                let Some(m_indices) = stream_members.get(stream_name) else {
+                    return Vec::new();
+                };
+                let centroid_opt = healthy_centroids.get(stream_name);
+                let name_vec_opt = topic_name_vecs.get(stream_name);
+                let stream_lc = stream_name.to_lowercase();
+                let mut scored: Vec<(f64, String)> = Vec::new();
+                for &m_idx in m_indices {
+                    let m_row = &active_notes[m_idx];
+                    let trimmed = m_row.title.trim();
+                    if trimmed.is_empty() || trimmed == "未命名" || trimmed == "随手记" {
+                        continue;
+                    }
+                    let is_user_src = matches!(
+                        effective_topic_source(stream_name, &m_row.topic_sources, m_row.topics_locked),
+                        TopicSource::Manual | TopicSource::Imported
+                    );
+                    let mut score = if is_user_src { 0.35 } else { 0.0 };
+                    if trimmed.to_lowercase().contains(&stream_lc) {
+                        score += 0.25;
+                    }
+                    if trimmed.chars().all(|c| {
+                        c.is_ascii_digit() || matches!(c, '.' | '-' | '/' | '\'' | ' ')
+                    }) {
+                        score -= 0.25;
+                    }
+                    if dims > 0 {
+                        if let Some(&row) = id_to_vec_row.get(&m_row.id) {
+                            let nv = &vec_snapshot.data[row * dims..(row + 1) * dims];
+                            if dot_product(nv, nv) > 1e-10 {
+                                if let Some(c) = centroid_opt {
+                                    score += 0.50 * dot_product(nv, c);
+                                }
+                                if let Some(nv_name) = name_vec_opt {
+                                    score += 0.50 * dot_product(nv, nv_name);
+                                }
+                            }
+                        }
+                    }
+                    scored.push((score, trimmed.to_string()));
+                }
+                scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+                let mut out = Vec::new();
+                let mut seen_t = HashSet::new();
+                for (_, t) in scored {
+                    if seen_t.insert(t.clone()) {
+                        out.push(t);
+                        if out.len() >= 3 {
+                            break;
+                        }
+                    }
+                }
+                out
+            };
+
+            let healthy_ctx: Vec<CandidateStreamContext> = healthy_list
+                .into_iter()
+                .map(|name| CandidateStreamContext {
+                    note_count: stream_counts.get(&name).copied().unwrap_or(0),
+                    pinned: pinned_set.contains(&name),
+                    sample_titles: pick_pure_sample_titles(&name),
+                    description: store.stream_descriptions.get(&name).cloned(),
+                    name,
+                })
+                .collect();
+            healthy_ctx_for_stage5 = healthy_ctx.clone();
+
+            if !review_indices.is_empty() {
+                on_progress(ClassificationAuditProgress {
+                    stage: "llm_review".to_string(),
+                    processed: 0,
+                    total: review_indices.len(),
+                    message: format!(
+                        "云端 LLM 正在精准复核 {} 篇疑似错配/待归类笔记（其余 {} 篇已确认健康不动）…",
+                        review_indices.len(),
+                        kept_count
+                    ),
+                });
+
+                let review_items: Vec<AuditLlmReviewItem> = review_indices
+                    .iter()
+                    .map(|&i| {
+                        let d = &drafts[i];
+                        let diag = if d.title.starts_with("会议记录") || d.title.starts_with("会议纪要") {
+                            format!("{}（注：标题标明这是一篇会议记录，如属常规会议请归入「会议纪要」）", d.diagnostic)
+                        } else {
+                            d.diagnostic.clone()
+                        };
+                        AuditLlmReviewItem {
+                            note_id: d.note_id.clone(),
+                            title: d.title.clone(),
+                            excerpt: d.llm_excerpt.clone(),
+                            current_topics: d.old_topics.clone(),
+                            diagnostic: diag,
+                            suggested_candidates: d.suggested_candidates.clone(),
+                            protected_topics: d.protected_topics.clone(),
+                            forbidden_topics: d.forbidden_topics.clone(),
+                        }
+                    })
+                    .collect();
+
+                match client.review_audit_candidates_batch(
+                    &review_items,
+                    &healthy_ctx,
+                    &cfg.pinned_streams,
+                    &policy,
+                ) {
+                    Ok(decisions) => {
+                        if !decisions.is_empty() {
+                            used_llm = true;
+                            for dec in decisions {
+                                llm_decision_map.insert(dec.note_id.clone(), dec);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[mote-audit] LLM batch review failed, falling back to local audit suggestions: {}",
+                            err
+                        );
+                    }
+                }
+            }
         }
 
-        // 所有笔记批次安全落盘并提交索引后，再持久化别名映射到 taxonomy.json，避免中途失败残留半态别名
-        if merged_aliases > 0 {
-            self.save_taxonomy_cached(&store)?;
+        // 5. 汇总逐篇结果，并对落入「空分类」的待归类池执行阶段 5：极短归「随手记」+ 高纯度聚团自动发现新流
+        let mut canonical_existing_map: HashMap<String, String> = HashMap::new();
+        let mut existing_stream_set: HashSet<String> = HashSet::new();
+        for h in healthy_streams.iter().chain(raw_stream_counts.keys()) {
+            existing_stream_set.insert(h.clone());
+            canonical_existing_map
+                .entry(canonical_topic_key(h))
+                .or_insert_with(|| h.clone());
         }
 
-        on_progress(ReclusterProgress {
-            stage: "done".to_string(),
-            scanned: scanned_notes,
-            updated: updated_notes,
-            total: total_updates,
+        struct PendingChangeMeta {
+            change: NoteClassificationChange,
+            llm_excerpt: String,
+            forbidden: HashSet<String>,
+        }
+
+        let mut pending_changes: Vec<PendingChangeMeta> = Vec::new();
+        for draft in drafts {
+            let forbidden_set: HashSet<String> = draft.forbidden_topics.iter().cloned().collect();
+            let (mut final_topics, final_reason, final_kind, final_conf) =
+                if let Some(dec) = llm_decision_map.remove(&draft.note_id) {
+                    if dec.keep_original {
+                        kept_count += 1;
+                        continue;
+                    }
+                    let aligned: Vec<String> = dec
+                        .topics
+                        .into_iter()
+                        .map(|t| {
+                            let k = canonical_topic_key(&t);
+                            canonical_existing_map.get(&k).cloned().unwrap_or(t)
+                        })
+                        .collect();
+                    let mut norm = normalize_topics(&aligned, &store);
+                    // 二次硬兜底：受保护标签必留（按原主流顺序前置，绝不倒序顶掉主流）、禁止标签必删
+                    norm.retain(|t| !forbidden_set.contains(t));
+                    for prot in draft.protected_topics.iter().rev() {
+                        norm.retain(|t| t != prot);
+                        norm.insert(0, prot.clone());
+                    }
+                    norm.truncate(max_topics);
+                    if norm == draft.old_topics {
+                        kept_count += 1;
+                        continue;
+                    }
+                    let kind = if draft.old_topics.is_empty() {
+                        AuditChangeKind::AssignUncategorized
+                    } else if !norm.is_empty()
+                        && norm.iter().all(|t| draft.old_topics.contains(t))
+                        && norm.len() < draft.old_topics.len()
+                    {
+                        AuditChangeKind::RemoveNoiseTag
+                    } else {
+                        AuditChangeKind::FixMisplaced
+                    };
+                    let reason = if dec.reason.is_empty() {
+                        draft.local_reason
+                    } else {
+                        dec.reason
+                    };
+                    (norm, reason, kind, 0.92)
+                } else {
+                    if draft.local_new_topics == draft.old_topics {
+                        kept_count += 1;
+                        continue;
+                    }
+                    let mut local = draft.local_new_topics;
+                    local.retain(|t| !forbidden_set.contains(t));
+                    for prot in draft.protected_topics.iter().rev() {
+                        local.retain(|t| t != prot);
+                        local.insert(0, prot.clone());
+                    }
+                    local.truncate(max_topics);
+                    if local == draft.old_topics {
+                        kept_count += 1;
+                        continue;
+                    }
+                    (local, draft.local_reason, draft.change_kind, draft.confidence)
+                };
+
+            // 若仍落入空分类且属于无录音的极短随手记（且用户未改为留白模式），直接归入「随手记」
+            let mut final_reason_mut = final_reason;
+            if final_topics.is_empty()
+                && !draft.has_audio
+                && cfg.short_note_fallback_mode != "uncategorized"
+                && !forbidden_set.contains("随手记")
+                && is_short_casual_note(&draft.title, &draft.llm_excerpt)
+            {
+                final_topics.push("随手记".to_string());
+                final_reason_mut = "极短随手记，归入「随手记」".to_string();
+            }
+
+            pending_changes.push(PendingChangeMeta {
+                change: NoteClassificationChange {
+                    note_id: draft.note_id,
+                    title: draft.title,
+                    snippet: draft.snippet,
+                    old_topics: draft.old_topics,
+                    new_topics: final_topics,
+                    change_kind: final_kind,
+                    reason: final_reason_mut,
+                    confidence: final_conf,
+                    default_selected: !draft.touches_imported,
+                    is_new_stream: false,
+                    new_stream_names: Vec::new(),
+                    touches_imported: draft.touches_imported,
+                },
+                llm_excerpt: draft.llm_excerpt,
+                forbidden: forbidden_set,
+            });
+        }
+
+        // 阶段 5：待归类池自动聚团成流（Emerging Stream Discovery）
+        // 汇总所有落入空分类 [] 的笔记（含从大流清出的 + 原先未分类留白的），
+        // 用本地向量做高纯度凝聚聚类，对 >= 2 篇的明确同类团一次性由云端 LLM 统一命名。
+        if cfg.auto_create_stream_enabled && dims > 0 {
+            if let Some(client) = llm_client.as_ref() {
+                enum PoolSource {
+                    ExistingChange(usize),
+                    UncategorizedStay(usize),
+                }
+                let mut pool: Vec<(PoolSource, String, String, Vec<f32>)> = Vec::new();
+                for (ci, pm) in pending_changes.iter().enumerate() {
+                    if !pm.change.new_topics.is_empty() {
+                        continue;
+                    }
+                    if let Some(&row) = id_to_vec_row.get(&pm.change.note_id) {
+                        let slice = &vec_snapshot.data[row * dims..(row + 1) * dims];
+                        if dot_product(slice, slice) > 1e-10 {
+                            pool.push((
+                                PoolSource::ExistingChange(ci),
+                                pm.change.title.clone(),
+                                pm.llm_excerpt.clone(),
+                                slice.to_vec(),
+                            ));
+                        }
+                    }
+                }
+                for (ui, (uid, utitle, _usnip, uexc, _uforb)) in
+                    uncategorized_stay_pool.iter().enumerate()
+                {
+                    if let Some(&row) = id_to_vec_row.get(uid) {
+                        let slice = &vec_snapshot.data[row * dims..(row + 1) * dims];
+                        if dot_product(slice, slice) > 1e-10 {
+                            pool.push((
+                                PoolSource::UncategorizedStay(ui),
+                                utitle.clone(),
+                                uexc.clone(),
+                                slice.to_vec(),
+                            ));
+                        }
+                    }
+                }
+
+                if pool.len() >= 2 {
+                    let cluster_threshold = cal.assign_threshold.max(0.55);
+                    let mut clusters: Vec<(Vec<usize>, Vec<f32>)> = Vec::new();
+                    for (p_idx, (_, _, _, pvec)) in pool.iter().enumerate() {
+                        let mut best_c: Option<(usize, f64)> = None;
+                        for (c_idx, (_, centroid)) in clusters.iter().enumerate() {
+                            let sim = dot_product(pvec, centroid);
+                            if sim >= cluster_threshold
+                                && best_c.map(|(_, s)| sim > s).unwrap_or(true)
+                            {
+                                best_c = Some((c_idx, sim));
+                            }
+                        }
+                        if let Some((c_idx, _)) = best_c {
+                            clusters[c_idx].0.push(p_idx);
+                            let mut sum = vec![0.0f32; dims];
+                            for &member_p in &clusters[c_idx].0 {
+                                for (dst, &x) in sum.iter_mut().zip(pool[member_p].3.iter()) {
+                                    *dst += x;
+                                }
+                            }
+                            l2_normalize(&mut sum);
+                            clusters[c_idx].1 = sum;
+                        } else {
+                            clusters.push((vec![p_idx], pvec.clone()));
+                        }
+                    }
+
+                    let multi_clusters: Vec<Vec<usize>> = clusters
+                        .into_iter()
+                        .map(|(members, _)| members)
+                        .filter(|m| m.len() >= 2)
+                        .take(12)
+                        .collect();
+
+                    if !multi_clusters.is_empty() {
+                        on_progress(ClassificationAuditProgress {
+                            stage: "discovering_streams".to_string(),
+                            processed: 0,
+                            total: multi_clusters.len(),
+                            message: format!(
+                                "正在为 {} 组同类待归类笔记评估新建瀑布流…",
+                                multi_clusters.len()
+                            ),
+                        });
+
+                        let cluster_samples: Vec<Vec<String>> = multi_clusters
+                            .iter()
+                            .map(|members| {
+                                members
+                                    .iter()
+                                    .take(6)
+                                    .map(|&pi| {
+                                        format!(
+                                            "{}：{}",
+                                            truncate_chars(&pool[pi].1, 24),
+                                            truncate_chars(&pool[pi].2, 60)
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .collect();
+
+                        if let Ok(cluster_names) = client.name_emerging_clusters_batch(
+                            &cluster_samples,
+                            &healthy_ctx_for_stage5,
+                            &policy,
+                        ) {
+                            used_llm = true;
+                            for (members, opt_name) in
+                                multi_clusters.into_iter().zip(cluster_names.into_iter())
+                            {
+                                let Some(raw_name) = opt_name else {
+                                    continue;
+                                };
+                                let clean = raw_name.trim().trim_start_matches('#').trim();
+                                if clean.is_empty()
+                                    || is_placeholder_topic(clean)
+                                    || is_generic_topic_name(clean)
+                                    || is_offline_compound_topic_name(clean)
+                                {
+                                    continue;
+                                }
+                                let key = canonical_topic_key(clean);
+                                let resolved_name = canonical_existing_map
+                                    .get(&key)
+                                    .cloned()
+                                    .unwrap_or_else(|| resolve_topic_alias(clean, &store).to_string());
+                                let cluster_len = members.len();
+                                for pi in members {
+                                    match pool[pi].0 {
+                                        PoolSource::ExistingChange(ci) => {
+                                            let pm = &mut pending_changes[ci];
+                                            if !pm.forbidden.contains(&resolved_name) {
+                                                pm.change.new_topics = vec![resolved_name.clone()];
+                                                pm.change.reason = format!(
+                                                    "同类聚团发现新瀑布流「{}」（共 {} 篇）",
+                                                    resolved_name, cluster_len
+                                                );
+                                            }
+                                        }
+                                        PoolSource::UncategorizedStay(ui) => {
+                                            let (ref uid, ref utitle, ref usnip, ref uexc, ref uforb) =
+                                                uncategorized_stay_pool[ui];
+                                            if !uforb.contains(&resolved_name) {
+                                                kept_count = kept_count.saturating_sub(1);
+                                                pending_changes.push(PendingChangeMeta {
+                                                    change: NoteClassificationChange {
+                                                        note_id: uid.clone(),
+                                                        title: utitle.clone(),
+                                                        snippet: usnip.clone(),
+                                                        old_topics: Vec::new(),
+                                                        new_topics: vec![resolved_name.clone()],
+                                                        change_kind:
+                                                            AuditChangeKind::AssignUncategorized,
+                                                        reason: format!(
+                                                            "同类聚团发现新瀑布流「{}」（共 {} 篇）",
+                                                            resolved_name, cluster_len
+                                                        ),
+                                                        confidence: 0.88,
+                                                        default_selected: true,
+                                                        is_new_stream: false,
+                                                        new_stream_names: Vec::new(),
+                                                        touches_imported: false,
+                                                    },
+                                                    llm_excerpt: uexc.clone(),
+                                                    forbidden: uforb.iter().cloned().collect(),
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 统一标注哪些变更引入了库中尚不存在的新流（供前端渲染「新流」徽章）
+        let mut final_changes: Vec<NoteClassificationChange> =
+            Vec::with_capacity(pending_changes.len());
+        for mut pm in pending_changes {
+            let new_names: Vec<String> = pm
+                .change
+                .new_topics
+                .iter()
+                .filter(|t| !existing_stream_set.contains(*t))
+                .cloned()
+                .collect();
+            pm.change.is_new_stream = !new_names.is_empty();
+            pm.change.new_stream_names = new_names;
+            final_changes.push(pm.change);
+        }
+
+        // 按优先级排序：错配纠正 → 清除噪声副流 → 新归类 → 同义合并
+        final_changes.sort_by(|a, b| {
+            let rank = |k: AuditChangeKind| match k {
+                AuditChangeKind::FixMisplaced => 0u8,
+                AuditChangeKind::RemoveNoiseTag => 1u8,
+                AuditChangeKind::AssignUncategorized => 2u8,
+                AuditChangeKind::MergeStream => 3u8,
+            };
+            rank(a.change_kind)
+                .cmp(&rank(b.change_kind))
+                .then_with(|| b.confidence.total_cmp(&a.confidence))
+                .then_with(|| a.note_id.cmp(&b.note_id))
         });
 
-        Ok(ReclusterReport {
-            scanned_notes,
-            updated_notes,
-            skipped_locked_notes,
-            merged_aliases,
+        let fix_misplaced_count = final_changes
+            .iter()
+            .filter(|c| c.change_kind == AuditChangeKind::FixMisplaced)
+            .count();
+        let remove_noise_count = final_changes
+            .iter()
+            .filter(|c| c.change_kind == AuditChangeKind::RemoveNoiseTag)
+            .count();
+        let assign_uncategorized_count = final_changes
+            .iter()
+            .filter(|c| c.change_kind == AuditChangeKind::AssignUncategorized)
+            .count();
+        let merge_streams_count = stream_merges.len();
+
+        on_progress(ClassificationAuditProgress {
+            stage: "done".to_string(),
+            processed: total_notes,
+            total: total_notes,
+            message: format!(
+                "体检完成：保持不变 {} 篇，建议优化 {} 篇",
+                kept_count,
+                final_changes.len()
+            ),
+        });
+
+        Ok(ClassificationAuditReport {
+            audit_id,
+            generated_at: Local::now(),
+            summary: ClassificationAuditSummary {
+                total_notes,
+                locked_count,
+                kept_count,
+                fix_misplaced_count,
+                remove_noise_count,
+                assign_uncategorized_count,
+                merge_streams_count,
+                used_llm,
+                model_engine: self.embedder.model_id().to_string(),
+            },
+            stream_merges,
+            changes: final_changes,
         })
     }
 
-    fn apply_recluster_topic_to_note_static(
-        notes_dir: &Path,
-        canon_root: &Path,
-        notes_dir_canon: &Path,
-        suppressed_watcher_hashes: Option<&Arc<Mutex<HashMap<PathBuf, String>>>>,
-        id: &str,
-        new_topics: &[String],
-    ) -> Result<Option<(String, Vec<String>, bool, u64, String)>> {
-        let bucket = note_lock_bucket(canon_root, id);
-        let _note_guard = note_write_locks()[bucket]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let file_name = format!("{}.md", id);
-        let path = notes_dir.join(&file_name);
-        let raw = match fs::read_to_string(&path) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
+    /// 应用用户确认的分类体检变更账单（零重算向量、支持重启后一键完整无损撤销）。
+    pub fn apply_classification_audit(
+        &self,
+        audit_id: &str,
+        changes: &[ApplyAuditNoteChange],
+        stream_merges: &[StreamMergeProposal],
+    ) -> Result<ApplyAuditResult> {
+        self.apply_classification_audit_with_pins(audit_id, changes, stream_merges, None)
+    }
 
-        // 快路径：原地重写 Frontmatter 的 topics 与 version，零 serde_yaml 全量反序列化/重序列化，正文 100% 字节原样保留
-        let (final_id, final_topics, final_locked, final_version, serialized) =
-            if let Some((new_ver, rewritten)) =
-                try_rewrite_topics_and_version_fast(&raw, new_topics)?
-            {
-                (
-                    id.to_string(),
-                    new_topics.to_vec(),
-                    false,
-                    new_ver,
-                    rewritten,
-                )
-            } else {
-                // 回退标准全量 YAML 路径（含 topics_locked: true 检查与无 Frontmatter 文件兼容）
-                let mut note = Self::parse_note_from_raw(&path, id, &raw)?;
-                if note.meta.topics_locked {
-                    return Ok(None);
-                }
-                if note.meta.topics == new_topics {
-                    return Ok(None);
-                }
-                note.meta.topics = new_topics.to_vec();
-                note.meta.version += 1;
-                let s = serialize_note_file(&note.meta, &note.body)?;
-                (
-                    note.meta.id,
-                    note.meta.topics,
-                    note.meta.topics_locked,
-                    note.meta.version,
-                    s,
-                )
-            };
+    /// 应用用户确认的分类体检变更账单（附带当前置顶流快照供撤销时完整恢复）：
+    /// - 体检应用写入的新标签来源仍记为 `TopicSource::Ai`（保留未改动的手动/导入标签原来源）；
+    /// - 若开启 `audit_allow_modify_manual` 替换了原手动锁定流，同步解除 `topics_locked = false` 避免矛盾态；
+    /// - 勾选的流合并/旧编号规范化提案会同步迁移全部关联笔记、别名表、流说明、关键词规则与负样本，并全部纳入撤销快照。
+    pub fn apply_classification_audit_with_pins(
+        &self,
+        audit_id: &str,
+        changes: &[ApplyAuditNoteChange],
+        stream_merges: &[StreamMergeProposal],
+        current_pinned_streams: Option<&[String]>,
+    ) -> Result<ApplyAuditResult> {
+        let store_snapshot = self.load_taxonomy_cached()?;
+        let old_aliases = store_snapshot.aliases.clone();
+        let old_stream_descriptions = store_snapshot.stream_descriptions.clone();
+        let old_keyword_rules = store_snapshot.keyword_rules.clone();
 
-        let hash = sha256_hex(&serialized);
-        write_atomic_fast_in_existing_dir(notes_dir, &file_name, serialized.as_bytes())?;
-        if let Some(map) = suppressed_watcher_hashes {
-            if let Ok(mut guard) = map.lock() {
-                if guard.len() > 16_384 {
-                    guard.clear();
-                }
-                guard.insert(path.clone(), hash.clone());
-                let canon = notes_dir_canon.join(&file_name);
-                if canon != path {
-                    guard.insert(canon, hash.clone());
+        let mut updated_notes = 0usize;
+        let mut skipped_changed_notes = 0usize;
+        let mut undo_entries: Vec<AuditUndoEntry> = Vec::with_capacity(changes.len());
+        let mut touched_note_ids: HashSet<String> = HashSet::new();
+
+        // 先构造本次用户勾选的合并/规范化映射表，便于同步归一化
+        let mut merge_mapping: HashMap<String, String> = HashMap::new();
+        for merge in stream_merges {
+            let target = merge.target_topic.trim();
+            if target.is_empty() || is_placeholder_topic(target) {
+                continue;
+            }
+            for from in &merge.from_topics {
+                let f = from.trim();
+                if !f.is_empty() && f != target {
+                    merge_mapping.insert(f.to_string(), target.to_string());
                 }
             }
         }
 
-        Ok(Some((
-            final_id,
-            final_topics,
-            final_locked,
-            final_version,
-            hash,
-        )))
+        for item in changes {
+            if validate_note_id(&item.note_id).is_err() {
+                continue;
+            }
+            let _guard = self.lock_note(&item.note_id);
+            let Ok(mut note) = self.get_note(&item.note_id) else {
+                skipped_changed_notes += 1;
+                continue;
+            };
+            // 若体检后用户已改动过该笔记分类，严格跳过绝不覆盖
+            if note.meta.topics != item.old_topics {
+                skipped_changed_notes += 1;
+                continue;
+            }
+
+            let old_topics = note.meta.topics.clone();
+            let old_sources = note.meta.topic_sources.clone();
+            let old_locked = note.meta.topics_locked;
+
+            let mapped_new: Vec<String> = item
+                .new_topics
+                .iter()
+                .map(|t| merge_mapping.get(t).cloned().unwrap_or_else(|| t.clone()))
+                .collect();
+            // 单流极简原则：严格截断为最多 1 个主瀑布流
+            let mut normalized = normalize_topics(&mapped_new, &store_snapshot);
+            normalized.truncate(1);
+            note.meta.topics = normalized;
+
+            // 保留原有未动标签的来源；体检新增/替换的标签来源记为 Ai（不冻结）
+            let mut next_sources = BTreeMap::new();
+            for t in &note.meta.topics {
+                let src = if old_topics.iter().any(|o| o == t) {
+                    effective_topic_source(t, &old_sources, old_locked)
+                } else {
+                    TopicSource::Ai
+                };
+                next_sources.insert(t.clone(), src);
+            }
+            note.meta.topic_sources = next_sources;
+
+            // 若原本锁定的手动流已被 AI 体检替换或清空，同步解锁 topics_locked，杜绝 locked=true + source=Ai 矛盾态
+            if old_locked {
+                let has_manual = note.meta.topics.iter().any(|t| {
+                    note.meta.topic_sources.get(t).copied() == Some(TopicSource::Manual)
+                });
+                if !has_manual {
+                    note.meta.topics_locked = false;
+                }
+            }
+
+            // 录音单流兜底（严格尊重笔记级负样本，绝不强加用户曾移出的「会议纪要」）
+            let rejected: HashSet<String> = store_snapshot
+                .note_rejected_topics
+                .get(&note.meta.id)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            ensure_meeting_topic_clue(&mut note.meta, &rejected);
+
+            if note.meta.topics == old_topics
+                && note.meta.topic_sources == old_sources
+                && note.meta.topics_locked == old_locked
+            {
+                continue;
+            }
+
+            let applied_topics = note.meta.topics.clone();
+            note.meta.version += 1;
+            self.persist_active_note_metadata_only(&note)?;
+            touched_note_ids.insert(item.note_id.clone());
+            updated_notes += 1;
+            undo_entries.push(AuditUndoEntry {
+                note_id: item.note_id.clone(),
+                old_topics,
+                applied_topics,
+                old_topic_sources: old_sources,
+                old_topics_locked: old_locked,
+            });
+        }
+
+        // 应用勾选的流合并 / 旧编号规范化提案：同步迁移关联笔记（保留最高优先级来源）与规则
+        let mut merged_streams = 0usize;
+        if !merge_mapping.is_empty() {
+            for merge in stream_merges {
+                let target = merge.target_topic.trim();
+                if !target.is_empty()
+                    && !is_placeholder_topic(target)
+                    && merge
+                        .from_topics
+                        .iter()
+                        .any(|f| !f.trim().is_empty() && f.trim() != target)
+                {
+                    merged_streams += 1;
+                }
+            }
+
+            // 把挂着被合并旧流名的其余活跃笔记同步改名（保留最高优先级来源、单流收敛、不碰正文）
+            let mut affected_ids: HashSet<String> = HashSet::new();
+            for from in merge_mapping.keys() {
+                if let Ok(ids) = self.index.list_active_note_ids_by_topic(from) {
+                    for nid in ids {
+                        if !touched_note_ids.contains(&nid) {
+                            affected_ids.insert(nid);
+                        }
+                    }
+                }
+            }
+            for nid in affected_ids {
+                if validate_note_id(&nid).is_err() {
+                    continue;
+                }
+                let _guard = self.lock_note(&nid);
+                let Ok(mut note) = self.get_note(&nid) else {
+                    continue;
+                };
+                let old_topics = note.meta.topics.clone();
+                let old_sources = note.meta.topic_sources.clone();
+                let old_locked = note.meta.topics_locked;
+
+                let mut next_topics = Vec::new();
+                let mut next_sources = BTreeMap::new();
+                for t in &old_topics {
+                    let mapped = merge_mapping.get(t).cloned().unwrap_or_else(|| t.clone());
+                    let src = effective_topic_source(t, &old_sources, old_locked);
+                    if !next_topics.contains(&mapped) {
+                        next_topics.push(mapped.clone());
+                    }
+                    let entry = next_sources.entry(mapped).or_insert(src);
+                    if src > *entry {
+                        *entry = src;
+                    }
+                }
+                next_topics.truncate(1);
+                next_sources.retain(|k, _| next_topics.contains(k));
+                if next_topics == old_topics && next_sources == old_sources {
+                    continue;
+                }
+                note.meta.topics = next_topics.clone();
+                note.meta.topic_sources = next_sources;
+                note.meta.version += 1;
+                self.persist_active_note_metadata_only(&note)?;
+                updated_notes += 1;
+                undo_entries.push(AuditUndoEntry {
+                    note_id: nid,
+                    old_topics,
+                    applied_topics: next_topics,
+                    old_topic_sources: old_sources,
+                    old_topics_locked: old_locked,
+                });
+            }
+
+            // 持 taxonomy 进程级写锁持久化别名、流说明、关键词规则与负样本迁移
+            self.update_taxonomy(|store| {
+                for (from, target) in &merge_mapping {
+                    if !creates_alias_cycle(&store.aliases, from, target) {
+                        store.aliases.insert(from.clone(), target.clone());
+                    }
+                    if let Some(desc) = store.stream_descriptions.remove(from) {
+                        store
+                            .stream_descriptions
+                            .entry(target.clone())
+                            .or_insert(desc);
+                    }
+                    for rule in &mut store.keyword_rules {
+                        if rule.topic == *from {
+                            rule.topic = target.clone();
+                        }
+                    }
+                    for rej_list in store.note_rejected_topics.values_mut() {
+                        if rej_list.iter().any(|r| r == from) {
+                            let mut deduped = Vec::with_capacity(rej_list.len());
+                            for r in rej_list.iter() {
+                                let mapped = if r == from { target.as_str() } else { r.as_str() };
+                                if !deduped.iter().any(|x: &String| x == mapped) {
+                                    deduped.push(mapped.to_string());
+                                }
+                            }
+                            *rej_list = deduped;
+                        }
+                    }
+                }
+                Ok((true, ()))
+            })?;
+        }
+
+        let can_undo = !undo_entries.is_empty() || merged_streams > 0;
+        if can_undo {
+            let snapshot = AuditUndoSnapshot {
+                audit_id: audit_id.to_string(),
+                applied_at: Local::now(),
+                entries: undo_entries,
+                old_aliases: if merged_streams > 0 {
+                    Some(old_aliases)
+                } else {
+                    None
+                },
+                old_stream_descriptions: if merged_streams > 0 {
+                    Some(old_stream_descriptions)
+                } else {
+                    None
+                },
+                old_keyword_rules: if merged_streams > 0 {
+                    Some(old_keyword_rules)
+                } else {
+                    None
+                },
+                old_pinned_streams: if merged_streams > 0 {
+                    current_pinned_streams.map(|p| p.to_vec())
+                } else {
+                    None
+                },
+            };
+            let json = serde_json::to_string_pretty(&snapshot)
+                .map_err(|e| MoteError::Config(format!("序列化撤销快照失败: {}", e)))?;
+            write_atomic(&self.audit_undo_path(), json.as_bytes())?;
+        }
+
+        Ok(ApplyAuditResult {
+            audit_id: audit_id.to_string(),
+            updated_notes,
+            merged_streams,
+            skipped_changed_notes,
+            can_undo,
+        })
     }
 
-    /// 删除指定命名瀑布流（仅剥离该流标签与纠偏记录，所有笔记正文与文件 100% 保留在「全部」瀑布流中）
+    /// 一键无损撤销最近一次分类体检应用（恢复笔记分类与标签来源、别名表、流说明、关键词规则，绝不触碰正文）
+    pub fn undo_classification_audit(&self, audit_id: &str) -> Result<UndoAuditResult> {
+        let (res, _) = self.undo_classification_audit_with_pins(audit_id)?;
+        Ok(res)
+    }
+
+    /// 一键无损撤销最近一次分类体检应用，并返回需恢复的 `old_pinned_streams`（供桌面端同步恢复配置与共享快照）
+    pub fn undo_classification_audit_with_pins(
+        &self,
+        audit_id: &str,
+    ) -> Result<(UndoAuditResult, Option<Vec<String>>)> {
+        let path = self.audit_undo_path();
+        if !path.exists() {
+            return Err(MoteError::Config("当前没有可撤销的分类整理记录".into()));
+        }
+        let raw = fs::read_to_string(&path)?;
+        let snapshot: AuditUndoSnapshot = serde_json::from_str(&raw)
+            .map_err(|e| MoteError::Config(format!("撤销快照解析失败: {}", e)))?;
+        if !audit_id.trim().is_empty() && snapshot.audit_id != audit_id.trim() {
+            return Err(MoteError::Config("该次整理记录已过期或已被新记录覆盖".into()));
+        }
+
+        let mut restored_notes = 0usize;
+        let mut skipped_modified_notes = 0usize;
+
+        for entry in &snapshot.entries {
+            if validate_note_id(&entry.note_id).is_err() {
+                continue;
+            }
+            let _guard = self.lock_note(&entry.note_id);
+            let Ok(mut note) = self.get_note(&entry.note_id) else {
+                skipped_modified_notes += 1;
+                continue;
+            };
+            if note.meta.topics != entry.applied_topics
+                || (note.meta.topics_locked && !entry.old_topics_locked)
+            {
+                skipped_modified_notes += 1;
+                continue;
+            }
+            note.meta.topics = entry.old_topics.clone();
+            note.meta.topic_sources = entry.old_topic_sources.clone();
+            note.meta.topics_locked = entry.old_topics_locked;
+            note.meta.version += 1;
+            self.persist_active_note_metadata_only(&note)?;
+            restored_notes += 1;
+        }
+
+        if snapshot.old_aliases.is_some()
+            || snapshot.old_stream_descriptions.is_some()
+            || snapshot.old_keyword_rules.is_some()
+        {
+            let old_aliases = snapshot.old_aliases;
+            let old_descs = snapshot.old_stream_descriptions;
+            let old_rules = snapshot.old_keyword_rules;
+            self.update_taxonomy(|store| {
+                if let Some(a) = old_aliases {
+                    store.aliases = a;
+                }
+                if let Some(d) = old_descs {
+                    store.stream_descriptions = d;
+                }
+                if let Some(r) = old_rules {
+                    store.keyword_rules = r;
+                }
+                Ok((true, ()))
+            })?;
+        }
+
+        let _ = fs::remove_file(&path);
+
+        Ok((
+            UndoAuditResult {
+                audit_id: snapshot.audit_id,
+                restored_notes,
+                skipped_modified_notes,
+            },
+            snapshot.old_pinned_streams,
+        ))
+    }
+
+    /// 删除指定命名瀑布流（仅剥离该流标签与关联规则/纠偏/负样本记录，所有笔记正文与文件 100% 保留在「全部」瀑布流中）
     pub fn delete_stream(&self, stream_name: &str) -> Result<usize> {
         let target = stream_name.trim();
         if target.is_empty() {
             return Ok(0);
         }
 
-        // 1. 清理 taxonomy.json 中指向该流的别名、关键词与纠偏样本，避免后续自动归类让它“复活”
-        let mut store = self.load_taxonomy_cached()?;
-        let mut store_changed = false;
-        if store.topic_keywords.remove(target).is_some() {
-            store_changed = true;
-        }
-        let before_aliases = store.aliases.len();
-        store.aliases.retain(|k, v| k != target && v != target);
-        if store.aliases.len() != before_aliases {
-            store_changed = true;
-        }
-        for corr in &mut store.corrections {
-            let before = corr.topics.len();
-            corr.topics.retain(|t| t != target);
-            if corr.topics.len() != before {
+        // 1. 持进程级写锁彻底清理 taxonomy.json 中指向该流的所有记录，避免后续自动归类/关键词规则让它“复活”
+        self.update_taxonomy(|store| {
+            let mut store_changed = false;
+            if store.topic_keywords.remove(target).is_some() {
                 store_changed = true;
             }
-        }
-        let before_corrs = store.corrections.len();
-        store.corrections.retain(|c| !c.topics.is_empty());
-        if store.corrections.len() != before_corrs {
-            store_changed = true;
-        }
-        if store_changed {
-            self.save_taxonomy_cached(&store)?;
-        }
+            if store.stream_descriptions.remove(target).is_some() {
+                store_changed = true;
+            }
+            let before_rules = store.keyword_rules.len();
+            store.keyword_rules.retain(|r| r.topic != target);
+            if store.keyword_rules.len() != before_rules {
+                store_changed = true;
+            }
+            let before_aliases = store.aliases.len();
+            store.aliases.retain(|k, v| k != target && v != target);
+            if store.aliases.len() != before_aliases {
+                store_changed = true;
+            }
+            for corr in &mut store.corrections {
+                let before_t = corr.topics.len();
+                corr.topics.retain(|t| t != target);
+                let before_r = corr.removed_topics.len();
+                corr.removed_topics.retain(|t| t != target);
+                if corr.topics.len() != before_t || corr.removed_topics.len() != before_r {
+                    store_changed = true;
+                }
+            }
+            let before_corrs = store.corrections.len();
+            store
+                .corrections
+                .retain(|c| !c.topics.is_empty() || !c.removed_topics.is_empty());
+            if store.corrections.len() != before_corrs {
+                store_changed = true;
+            }
+            let mut empty_rej_ids = Vec::new();
+            for (nid, list) in store.note_rejected_topics.iter_mut() {
+                let before = list.len();
+                list.retain(|t| t != target);
+                if list.len() != before {
+                    store_changed = true;
+                }
+                if list.is_empty() {
+                    empty_rej_ids.push(nid.clone());
+                }
+            }
+            for nid in empty_rej_ids {
+                store.note_rejected_topics.remove(&nid);
+                store_changed = true;
+            }
+            Ok((store_changed, ()))
+        })?;
 
-        // 2. 先走 SQL 关联表精准定位受影响笔记，仅读盘修改变化文件 + 单事务批更新（不重算向量）
+        // 2. 先走 SQL 关联表精准定位受影响笔记，同步清理 topics 与 topic_sources + 单事务批更新（不重算向量）
         let affected_ids = self
             .index
             .find_note_ids_by_topics(&[target.to_string()], false)?;
-        let mut batch_updates: Vec<(String, Vec<String>, bool, u64, String)> =
-            Vec::with_capacity(affected_ids.len());
+        let mut batch_updates: Vec<NoteTopicBatchUpdate> = Vec::with_capacity(affected_ids.len());
 
         for id in affected_ids {
             let _note_guard = self.lock_note(&id);
@@ -2213,7 +5062,8 @@ impl Vault {
             let mut note = self.read_note_at(&path, &id)?;
             let before = note.meta.topics.len();
             note.meta.topics.retain(|t| t != target);
-            if note.meta.topics.len() != before {
+            let removed_src = note.meta.topic_sources.remove(target).is_some();
+            if note.meta.topics.len() != before || removed_src {
                 if note.meta.topics.is_empty() {
                     note.meta.topics_locked = false;
                 }
@@ -2222,13 +5072,14 @@ impl Vault {
                 let hash = sha256_hex(&serialized);
                 write_atomic_fast(&path, serialized.as_bytes())?;
                 self.register_suppressed_hash(&path, &hash);
-                batch_updates.push((
-                    note.meta.id,
-                    note.meta.topics,
-                    note.meta.topics_locked,
-                    note.meta.version,
-                    hash,
-                ));
+                batch_updates.push(NoteTopicBatchUpdate {
+                    id: note.meta.id,
+                    topics: note.meta.topics,
+                    topic_sources: note.meta.topic_sources,
+                    topics_locked: note.meta.topics_locked,
+                    version: note.meta.version,
+                    content_hash: hash,
+                });
             }
         }
 
@@ -2241,7 +5092,7 @@ impl Vault {
         Ok(updated_notes)
     }
 
-    /// 无损重命名指定瀑布流（同步更新所有活跃笔记归属与 taxonomy 记忆，若目标名已存在则自动合并去重）
+    /// 无损重命名/合并指定瀑布流（同步更新所有活跃笔记归属、`topic_sources` 与完整 `taxonomy` 记忆，冲突按 Manual > Imported > Ai 取高优先级）
     pub fn rename_stream(&self, from_name: &str, to_name: &str) -> Result<usize> {
         let from = from_name.trim();
         let to = to_name.trim();
@@ -2249,72 +5100,120 @@ impl Vault {
             return Ok(0);
         }
 
-        // 1. 迁移 taxonomy.json 中的关键词、别名与纠偏样本，保留 AI 记忆且避免旧名“复活”
-        let mut store = self.load_taxonomy_cached()?;
-        let mut store_changed = false;
+        // 1. 持进程级写锁完整迁移 taxonomy.json 中的关键词、流说明、关键词规则、别名、纠偏样本与负样本
+        self.update_taxonomy(|store| {
+            let mut store_changed = false;
 
-        if let Some(old_keywords) = store.topic_keywords.remove(from) {
-            let entry = store.topic_keywords.entry(to.to_string()).or_default();
-            for kw in old_keywords {
-                if !entry.contains(&kw) {
-                    entry.push(kw);
-                }
-            }
-            store_changed = true;
-        }
-
-        let mut next_aliases = std::collections::BTreeMap::new();
-        for (k, v) in store.aliases.iter() {
-            if k == to {
-                store_changed = true;
-                continue;
-            }
-            if k == from {
-                store_changed = true;
-                continue;
-            }
-            let mapped_v = if v == from {
-                store_changed = true;
-                to.to_string()
-            } else {
-                v.clone()
-            };
-            if mapped_v != *k {
-                next_aliases.insert(k.clone(), mapped_v);
-            } else {
-                store_changed = true;
-            }
-        }
-        next_aliases.insert(from.to_string(), to.to_string());
-        if next_aliases != store.aliases {
-            store.aliases = next_aliases;
-            store_changed = true;
-        }
-
-        for corr in &mut store.corrections {
-            if corr.topics.iter().any(|t| t == from) {
-                let mut deduped = Vec::with_capacity(corr.topics.len());
-                for t in &corr.topics {
-                    let mapped = if t == from { to } else { t.as_str() };
-                    if !deduped.iter().any(|x: &String| x == mapped) {
-                        deduped.push(mapped.to_string());
+            if let Some(old_keywords) = store.topic_keywords.remove(from) {
+                let entry = store.topic_keywords.entry(to.to_string()).or_default();
+                for kw in old_keywords {
+                    if !entry.contains(&kw) {
+                        entry.push(kw);
                     }
                 }
-                corr.topics = deduped;
                 store_changed = true;
             }
-        }
 
-        if store_changed {
-            self.save_taxonomy_cached(&store)?;
-        }
+            if let Some(old_desc) = store.stream_descriptions.remove(from) {
+                store
+                    .stream_descriptions
+                    .entry(to.to_string())
+                    .or_insert(old_desc);
+                store_changed = true;
+            }
 
-        // 2. 先走 SQL 关联表精准定位受影响笔记，仅读盘修改变化文件 + 单事务批更新（不重算向量）
+            let mut seen_rule_keys = HashSet::new();
+            let mut next_rules = Vec::with_capacity(store.keyword_rules.len());
+            for mut rule in store.keyword_rules.drain(..) {
+                if rule.topic == from {
+                    rule.topic = to.to_string();
+                    store_changed = true;
+                }
+                let dedup_key = format!(
+                    "{}|{}|{:?}",
+                    rule.keyword.to_lowercase(),
+                    rule.topic.to_lowercase(),
+                    rule.mode
+                );
+                if seen_rule_keys.insert(dedup_key) {
+                    next_rules.push(rule);
+                } else {
+                    store_changed = true;
+                }
+            }
+            store.keyword_rules = next_rules;
+
+            let mut next_aliases = std::collections::BTreeMap::new();
+            for (k, v) in store.aliases.iter() {
+                if k == to || k == from {
+                    store_changed = true;
+                    continue;
+                }
+                let mapped_v = if v == from {
+                    store_changed = true;
+                    to.to_string()
+                } else {
+                    v.clone()
+                };
+                if mapped_v != *k {
+                    next_aliases.insert(k.clone(), mapped_v);
+                } else {
+                    store_changed = true;
+                }
+            }
+            next_aliases.insert(from.to_string(), to.to_string());
+            if next_aliases != store.aliases {
+                store.aliases = next_aliases;
+                store_changed = true;
+            }
+
+            for corr in &mut store.corrections {
+                if corr.topics.iter().any(|t| t == from) {
+                    let mut deduped = Vec::with_capacity(corr.topics.len());
+                    for t in &corr.topics {
+                        let mapped = if t == from { to } else { t.as_str() };
+                        if !deduped.iter().any(|x: &String| x == mapped) {
+                            deduped.push(mapped.to_string());
+                        }
+                    }
+                    corr.topics = deduped;
+                    store_changed = true;
+                }
+                if corr.removed_topics.iter().any(|t| t == from) {
+                    let mut deduped = Vec::with_capacity(corr.removed_topics.len());
+                    for t in &corr.removed_topics {
+                        let mapped = if t == from { to } else { t.as_str() };
+                        if !deduped.iter().any(|x: &String| x == mapped) {
+                            deduped.push(mapped.to_string());
+                        }
+                    }
+                    corr.removed_topics = deduped;
+                    store_changed = true;
+                }
+            }
+
+            for rej_list in store.note_rejected_topics.values_mut() {
+                if rej_list.iter().any(|t| t == from) {
+                    let mut deduped = Vec::with_capacity(rej_list.len());
+                    for t in rej_list.iter() {
+                        let mapped = if t == from { to } else { t.as_str() };
+                        if !deduped.iter().any(|x: &String| x == mapped) {
+                            deduped.push(mapped.to_string());
+                        }
+                    }
+                    *rej_list = deduped;
+                    store_changed = true;
+                }
+            }
+
+            Ok((store_changed, ()))
+        })?;
+
+        // 2. 先走 SQL 关联表精准定位受影响笔记，同步迁移 topics 与 topic_sources（冲突按 Manual > Imported > Ai 取高优先级）
         let affected_ids = self
             .index
             .find_note_ids_by_topics(&[from.to_string()], false)?;
-        let mut batch_updates: Vec<(String, Vec<String>, bool, u64, String)> =
-            Vec::with_capacity(affected_ids.len());
+        let mut batch_updates: Vec<NoteTopicBatchUpdate> = Vec::with_capacity(affected_ids.len());
 
         for id in affected_ids {
             let _note_guard = self.lock_note(&id);
@@ -2324,26 +5223,36 @@ impl Vault {
             }
             let mut note = self.read_note_at(&path, &id)?;
             if note.meta.topics.iter().any(|t| t == from) {
+                let old_sources = note.meta.topic_sources.clone();
+                let old_locked = note.meta.topics_locked;
                 let mut deduped = Vec::with_capacity(note.meta.topics.len());
+                let mut next_sources = BTreeMap::new();
                 for t in &note.meta.topics {
                     let mapped = if t == from { to } else { t.as_str() };
+                    let src = effective_topic_source(t, &old_sources, old_locked);
                     if !deduped.iter().any(|x: &String| x == mapped) {
                         deduped.push(mapped.to_string());
                     }
+                    let entry = next_sources.entry(mapped.to_string()).or_insert(src);
+                    if src > *entry {
+                        *entry = src;
+                    }
                 }
                 note.meta.topics = deduped;
+                note.meta.topic_sources = next_sources;
                 note.meta.version += 1;
                 let serialized = serialize_note_file(&note.meta, &note.body)?;
                 let hash = sha256_hex(&serialized);
                 write_atomic_fast(&path, serialized.as_bytes())?;
                 self.register_suppressed_hash(&path, &hash);
-                batch_updates.push((
-                    note.meta.id,
-                    note.meta.topics,
-                    note.meta.topics_locked,
-                    note.meta.version,
-                    hash,
-                ));
+                batch_updates.push(NoteTopicBatchUpdate {
+                    id: note.meta.id,
+                    topics: note.meta.topics,
+                    topic_sources: note.meta.topic_sources,
+                    topics_locked: note.meta.topics_locked,
+                    version: note.meta.version,
+                    content_hash: hash,
+                });
             }
         }
 
@@ -2499,7 +5408,8 @@ impl Vault {
         Ok(root.join(rel_path))
     }
 
-    /// 为指定笔记挂载（或更新）一条录音元数据，同步写入 Frontmatter 并把逐字稿纳入 FTS5 全文索引
+    /// 为指定笔记挂载（或更新）一条录音元数据，同步写入 Frontmatter 并把逐字稿纳入 FTS5 全文索引；
+    /// 同时更新形态为 `NoteKind::Meeting`。
     pub fn attach_recording(&self, note_id: &str, recording: RecordingMeta) -> Result<Note> {
         validate_note_id(note_id)?;
         let _note_guard = self.lock_note(note_id);
@@ -2515,6 +5425,17 @@ impl Vault {
             note.meta.recordings.push(recording);
         }
         note.meta.has_audio = !note.meta.recordings.is_empty();
+        if note.meta.has_audio {
+            note.meta.note_kind = NoteKind::Meeting;
+            let rejected: HashSet<String> = self
+                .load_taxonomy_cached()
+                .ok()
+                .and_then(|tax| tax.note_rejected_topics.get(note_id).cloned())
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            ensure_meeting_topic_clue(&mut note.meta, &rejected);
+        }
         note.meta.updated_at = Local::now();
         note.meta.version += 1;
         self.persist_active_note(&note)?;
@@ -2553,15 +5474,17 @@ impl Vault {
         Ok((rec, raw_markdown, segments))
     }
 
-    /// 原子覆盖某条录音的 `.transcript.md` 逐字稿，并同步刷新 SQLite FTS5 全文索引
-    /// （供高精度/云端重新转写使用，不修改笔记正文与版本号）
+    /// 原子覆盖某条录音的 `.transcript.md` 逐字稿，并同步刷新形态与 SQLite FTS5 全文索引
+    /// （供高精度/云端重新转写使用，不修改笔记正文与版本号；若形态发生变化则原子回写 Frontmatter）
     pub fn replace_recording_transcript(
         &self,
         note_id: &str,
         recording_id: &str,
         segments: &[TranscriptSegment],
     ) -> Result<(RecordingMeta, String)> {
-        let note = self.get_note(note_id)?;
+        validate_note_id(note_id)?;
+        let _note_guard = self.lock_note(note_id);
+        let mut note = self.get_note(note_id)?;
         let rec = if recording_id.trim().is_empty() {
             note.meta.recordings.last().cloned()
         } else {
@@ -2585,10 +5508,22 @@ impl Vault {
         }
         write_atomic(&abs_path, markdown.as_bytes())?;
 
-        // 同步刷新该笔记的 SQLite FTS5 索引（保留原笔记正文与 Frontmatter）
+        let transcript_text = self.collect_note_transcript_text(&note.meta);
+        let mut meta_changed = false;
+        if note.meta.note_kind != NoteKind::Meeting {
+            note.meta.note_kind = NoteKind::Meeting;
+            meta_changed = true;
+        }
+
+        // 若形态有更新则同步原子回写 .md（保持正文与 version 不变，避免破坏乐观锁与外部引用）
         let serialized = serialize_note_file(&note.meta, &note.body)?;
         let hash = sha256_hex(&serialized);
-        let transcript_text = self.collect_note_transcript_text(&note.meta);
+        if meta_changed {
+            write_atomic(&note.path, serialized.as_bytes())?;
+            self.register_suppressed_hash(&note.path, &hash);
+        }
+
+        // 同步刷新该笔记的 SQLite FTS5 与形态索引
         self.index.upsert_note_with_transcript(
             &note.meta,
             &note.body,
@@ -2648,6 +5583,13 @@ impl Vault {
 
         let removed = note.meta.recordings.remove(pos);
         note.meta.has_audio = !note.meta.recordings.is_empty();
+        let body_analysis = analyze_body(&note.body);
+        note.meta.note_kind = infer_note_kind(
+            &note.meta.title,
+            &note.body,
+            &body_analysis,
+            note.meta.has_audio,
+        );
         note.meta.updated_at = Local::now();
         note.meta.version += 1;
         self.persist_active_note(&note)?;
@@ -3045,13 +5987,43 @@ impl Vault {
         if self.index.get_content_hash(stem)?.as_deref() == Some(hash.as_str()) {
             return Ok(false);
         }
-        let note = Self::parse_note_from_raw(path, stem, &raw)?;
+        let mut note = Self::parse_note_from_raw(path, stem, &raw)?;
+        let mut final_hash = hash;
+        // 外部编辑器（如 Obsidian）手改 frontmatter 的 topics 时，把新增但未标明来源的标签记为 Manual，
+        // 并同步轻量回写磁盘 .md（登记 suppressed_watcher_hashes 防回声循环），避免重读或 reindex 时丢失保护。
+        if !in_trash {
+            if let Ok(Some(old_topics)) = self.index.get_note_topics(stem) {
+                if old_topics != note.meta.topics {
+                    let mut sources_updated = false;
+                    for t in &note.meta.topics {
+                        if !old_topics.contains(t) && !note.meta.topic_sources.contains_key(t) {
+                            note.meta.topic_sources.insert(t.clone(), TopicSource::Manual);
+                            sources_updated = true;
+                        }
+                    }
+                    if sources_updated {
+                        let _note_guard = self.lock_note(stem);
+                        if let Ok(latest_raw) = fs::read_to_string(path) {
+                            if sha256_hex(&latest_raw) == final_hash {
+                                if let Ok(serialized) = serialize_note_file(&note.meta, &note.body) {
+                                    let new_hash = sha256_hex(&serialized);
+                                    if write_atomic(path, serialized.as_bytes()).is_ok() {
+                                        self.register_suppressed_hash(path, &new_hash);
+                                        final_hash = new_hash;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let transcript_text = self.collect_note_transcript_text(&note.meta);
         self.index.upsert_note_with_transcript(
             &note.meta,
             &note.body,
             &transcript_text,
-            &hash,
+            &final_hash,
             in_trash,
             self.embedder.as_ref(),
         )?;
@@ -3128,30 +6100,39 @@ impl Vault {
         })
     }
 
-    /// 批量导入散落的旧 `.md` 文件目录：采用批处理管线（`write_atomic_fast` + `sync_dir` + 预分词批量入库），
-    /// 彻底消除逐篇 fsync / 重复读 taxonomy / 逐篇重建质心带来的数十倍开销。
+    /// 批量导入散落的旧 `.md` 文件目录（默认选项：保留文件真实时间戳、跳过隐藏目录、兼容 Obsidian 附件搬运改写）。
     pub fn import_markdown_dir(&self, source_dir: &Path) -> Result<ImportReport> {
-        let mut md_paths: Vec<PathBuf> = Vec::new();
-        for entry in WalkDir::new(source_dir)
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
-            let path = entry.path();
-            if entry.file_type().is_file()
-                && path.extension().and_then(|e| e.to_str()) == Some("md")
-            {
-                md_paths.push(path.to_path_buf());
-            }
-        }
+        self.import_markdown_dir_with_options(source_dir, &ImportOptions::default())
+    }
+
+    /// 批量导入外部 Markdown / Obsidian 目录（可配置目录扁平映射为 `topics`、保留时间戳、附件搬运改写与演练预览）：
+    /// 采用批处理管线（`write_atomic_fast` + `sync_dir` + 预分词批量入库），
+    /// 彻底消除逐篇 fsync / 重复读 taxonomy / 逐篇重建质心带来的数十倍开销。
+    pub fn import_markdown_dir_with_options(
+        &self,
+        source_dir: &Path,
+        options: &ImportOptions,
+    ) -> Result<ImportReport> {
+        let scanned = scan_source_dir(source_dir, options);
+        let md_paths = scanned.md_paths;
+        let asset_index = scanned.asset_index;
 
         let mut imported = 0usize;
         let mut skipped = 0usize;
+        let mut copied_assets = 0usize;
+        let mut missing_assets = Vec::new();
+        let mut topics_summary: BTreeMap<String, usize> = BTreeMap::new();
         let mut created_ids = Vec::with_capacity(md_paths.len());
+
         if md_paths.is_empty() {
             return Ok(ImportReport {
                 imported,
                 skipped,
                 created_ids,
+                copied_assets,
+                missing_assets,
+                topics_summary,
+                dry_run: options.dry_run,
             });
         }
 
@@ -3188,48 +6169,70 @@ impl Vault {
                     continue;
                 }
 
-                let (parsed_meta, body) = parse_note_file(&raw).unwrap_or((None, raw));
+                let (parsed_meta, raw_body) = parse_note_file(&raw).unwrap_or((None, raw));
                 let fallback_title = path
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .map(|s| s.to_string());
 
-                let (title_opt, topics_opt, tags_opt, summary_opt) = if let Some(m) = parsed_meta {
-                    (
-                        if m.title.is_empty() {
-                            fallback_title
-                        } else {
-                            Some(m.title)
-                        },
-                        if m.topics.is_empty() {
-                            None
-                        } else {
-                            Some(m.topics)
-                        },
-                        if m.tags.is_empty() {
-                            None
-                        } else {
-                            Some(m.tags)
-                        },
-                        if m.summary.is_empty() {
-                            None
-                        } else {
-                            Some(m.summary)
-                        },
-                    )
-                } else {
-                    (fallback_title, None, None, None)
-                };
+                let (title_opt, fm_topics, tags_opt, summary_opt, fm_created, fm_updated) =
+                    if let Some(m) = parsed_meta {
+                        (
+                            if m.title.is_empty() {
+                                fallback_title
+                            } else {
+                                Some(m.title)
+                            },
+                            m.topics,
+                            if m.tags.is_empty() {
+                                None
+                            } else {
+                                Some(m.tags)
+                            },
+                            if m.summary.is_empty() {
+                                None
+                            } else {
+                                Some(m.summary)
+                            },
+                            Some(m.created_at),
+                            Some(m.updated_at),
+                        )
+                    } else {
+                        (fallback_title, Vec::new(), None, None, None, None)
+                    };
 
                 let now = Local::now();
-                let mut id = generate_note_id(now);
+                let (created_at, updated_at) = match (fm_created, fm_updated) {
+                    (Some(c), Some(u)) => (c, u),
+                    _ if options.preserve_timestamps => extract_file_timestamps(path, now),
+                    _ => (now, now),
+                };
+
+                let mut id = generate_note_id(created_at);
                 while used_ids.contains(&id)
                     || self.note_path(&id).exists()
                     || self.trash_path(&id).exists()
                 {
-                    id = generate_note_id(now);
+                    id = generate_note_id(created_at);
                 }
                 used_ids.insert(id.clone());
+
+                let body = if options.resolve_obsidian_embeds && !asset_index.is_empty() {
+                    let note_id_ref = id.as_str();
+                    let rewrite = rewrite_embedded_assets(
+                        &raw_body,
+                        path,
+                        source_dir,
+                        &asset_index,
+                        options.dry_run,
+                        |file_name, bytes| self.save_attachment(note_id_ref, file_name, bytes),
+                    )?;
+                    copied_assets += rewrite.copied_assets;
+                    missing_assets.extend(rewrite.missing_assets);
+                    rewrite.body
+                } else {
+                    raw_body
+                };
 
                 let analysis = analyze_body(&body);
                 let (title, title_source) = match title_opt.as_deref().map(str::trim) {
@@ -3246,28 +6249,55 @@ impl Vault {
                         }
                     }
                 }
+
+                // 单流极简目录映射：最具体的非泛词子目录作唯一主瀑布流，上层目录降级并入 tags，
+                // 源文件自带的多余流同样降级为 tags，并记录来源为 TopicSource::Imported。
+                let dir_clues = extract_dir_clues(source_dir, path, options.dir_topic_mode);
+                for dt in dir_clues.dir_tags {
+                    if !dt.is_empty() {
+                        tag_set.insert(dt);
+                    }
+                }
+                let mut combined_topics = Vec::new();
+                if let Some(primary_dir_topic) = dir_clues.primary_topic {
+                    combined_topics.push(primary_dir_topic);
+                }
+                combined_topics.extend(fm_topics);
+                let normalized_all = if combined_topics.is_empty() {
+                    Vec::new()
+                } else {
+                    normalize_topics(&combined_topics, &taxonomy)
+                };
+                let topics: Vec<String> = normalized_all.iter().take(1).cloned().collect();
+                for extra_topic in normalized_all.into_iter().skip(1) {
+                    if !extra_topic.is_empty() && !is_placeholder_topic(&extra_topic) {
+                        tag_set.insert(extra_topic);
+                    }
+                }
                 let tags: Vec<String> = tag_set.into_iter().collect();
 
                 let summary = match summary_opt.as_deref().map(str::trim) {
                     Some(s) if !s.is_empty() => s.to_string(),
                     _ => analysis.auto_summary.clone(),
                 };
+                let mut topic_sources = BTreeMap::new();
+                for t in &topics {
+                    topic_sources.insert(t.clone(), TopicSource::Imported);
+                }
 
-                let topics = match topics_opt {
-                    Some(ts) if !ts.is_empty() => normalize_topics(&ts, &taxonomy),
-                    _ => Vec::new(),
-                };
-
+                let note_kind = infer_note_kind(&title, &body, &analysis, false);
                 let meta = NoteMeta {
                     id: id.clone(),
                     title,
                     title_source,
-                    created_at: now,
-                    updated_at: now,
+                    created_at,
+                    updated_at,
                     deleted_at: None,
                     version: 1,
                     topics,
                     topics_locked: false,
+                    topic_sources,
+                    note_kind,
                     tags,
                     summary,
                     has_image: analysis.has_image,
@@ -3278,8 +6308,10 @@ impl Vault {
                     recordings: Vec::new(),
                 };
 
-                let embed_text = build_embed_text(&meta, &body, "");
-                embed_texts.push(embed_text);
+                if !options.dry_run {
+                    let embed_text = build_embed_text(&meta, &body, "");
+                    embed_texts.push(embed_text);
+                }
                 raw_entries.push((meta, body, id));
             }
 
@@ -3287,21 +6319,42 @@ impl Vault {
                 continue;
             }
 
+            if options.dry_run {
+                for (meta, _body, id) in raw_entries {
+                    for t in &meta.topics {
+                        *topics_summary.entry(t.clone()).or_insert(0) += 1;
+                    }
+                    created_ids.push(id);
+                    imported += 1;
+                }
+                continue;
+            }
+
             let batch_vecs = self.embedder.try_embed_documents_batch(&embed_texts);
             let mut prepared: Vec<ImportPrepared> = Vec::with_capacity(raw_entries.len());
 
             for ((mut meta, body, id), vec_opt) in raw_entries.into_iter().zip(batch_vecs.into_iter()) {
-                if meta.topics.is_empty() {
+                if meta.topics.is_empty() && self.auto_organize_enabled {
                     let analysis = analyze_body(&body);
-                    meta.topics = self.infer_topics_fast(
+                    let inferred = self.infer_single_topic_local(
+                        None,
                         &meta.title,
                         &body,
+                        "",
                         &analysis,
                         &taxonomy,
                         &[],
                         vec_opt.as_deref(),
                     );
+                    for t in &inferred {
+                        meta.topic_sources.insert(t.clone(), TopicSource::Ai);
+                    }
+                    meta.topics = inferred;
                 }
+                for t in &meta.topics {
+                    *topics_summary.entry(t.clone()).or_insert(0) += 1;
+                }
+
                 let dest_path = self.note_path(&id);
                 let serialized = serialize_note_file(&meta, &body)?;
                 let hash = sha256_hex(&serialized);
@@ -3354,6 +6407,10 @@ impl Vault {
             imported,
             skipped,
             created_ids,
+            copied_assets,
+            missing_assets,
+            topics_summary,
+            dry_run: options.dry_run,
         })
     }
 }
@@ -3408,7 +6465,7 @@ fn extract_local_keywords(title: &str, body: &str, max_tags: usize) -> Vec<Strin
     ranked.into_iter().take(max_tags).map(|(k, _)| k).collect()
 }
 
-fn build_local_ask_summary(question: &str, hits: &[SearchHit], llm_failed: bool) -> String {
+pub fn build_local_ask_summary(question: &str, hits: &[SearchHit], llm_failed: bool) -> String {
     let mut lines = Vec::new();
     if llm_failed {
         lines.push(format!(
@@ -3443,4 +6500,21 @@ fn build_local_ask_summary(question: &str, hits: &[SearchHit], llm_failed: bool)
     }
 
     lines.join("\n")
+}
+
+/// 确定性录音线索（单流兜底，严格尊重笔记级负样本）：
+/// 凡 `has_audio == true`、`!topics_locked`、当前尚无主瀑布流且 `"会议纪要"` 不在负样本中，
+/// 兜底归入 `"会议纪要"`（来源记为 Ai）；一旦已有项目流或用户曾移出「会议纪要」，绝不强插或加回。
+fn ensure_meeting_topic_clue(meta: &mut NoteMeta, rejected: &HashSet<String>) {
+    const MEETING_TOPIC: &str = "会议纪要";
+    if !meta.has_audio || meta.topics_locked || rejected.contains(MEETING_TOPIC) {
+        return;
+    }
+
+    let has_valid = meta.topics.iter().any(|t| !t.trim().is_empty());
+    if !has_valid {
+        meta.topics = vec![MEETING_TOPIC.to_string()];
+        meta.topic_sources
+            .insert(MEETING_TOPIC.to_string(), TopicSource::Ai);
+    }
 }

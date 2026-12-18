@@ -2,12 +2,14 @@ pub mod config;
 pub mod embedder;
 pub mod error;
 pub mod frontmatter;
+pub mod import;
 pub mod index;
 pub mod llm;
 pub mod local_asr;
 pub mod local_embed;
 pub mod model;
 pub mod organize;
+pub mod query_parser;
 pub mod storage;
 pub mod templates;
 pub mod tokenizer;
@@ -20,7 +22,11 @@ pub use config::{
 };
 pub use embedder::{Embedder, LocalLexicalEmbedder};
 pub use error::{MoteError, Result};
-pub use index::{new_shared_vector_cache, IndexDb, SharedVectorCache, VectorMatrixCache};
+pub use import::ExtractedDirClues;
+pub use index::{
+    new_shared_vector_cache, AuditNoteRow, IndexDb, NoteTopicBatchUpdate, SharedVectorCache,
+    VectorMatrixCache,
+};
 pub use llm::{
     AiOrganizeSuggestion, ChatMessage, LlmClient, LlmConnectionTestResult, RemoteHttpEmbedder,
 };
@@ -38,13 +44,19 @@ pub use local_embed::{
     ModelDownloadProgress, ModelFileSpec, ModelPresetsSnapshot,
 };
 pub use model::{
-    AskCitation, AskNotesResponse, AudioTrack, CreateNoteInput, GcReport, ImportReport,
-    ListNotesFilter, MatchKind, Note, NoteMeta, NoteSummary, OrganizeNoteInput, ReclusterMapping,
-    ReclusterProgress, ReclusterReport, RecordingMeta, RelatedNote, RelatedNotesResult,
-    SavedAttachment, SearchHit,
-    SearchMode, SearchQuery, StreamCard, StreamPage, StreamQuery, TaxonomyOverview, TimelineMonth,
-    TitleSource, TopicInfo, TranscriptSegment,
+    collect_required_topics, effective_topic_source, ApplyAuditNoteChange, ApplyAuditResult,
+    AskCitation, AskNotesResponse, AudioTrack, AuditChangeKind, ClassificationAuditProgress,
+    ClassificationAuditReport, ClassificationAuditSummary, ClassificationRules, CreateNoteInput,
+    DirTopicMode, GcReport, ImportOptions, ImportReport, KeywordRuleMode, ListNotesFilter,
+    MarkStreamSourceResult, MatchKind, Note, NoteClassificationChange, NoteKind, NoteMeta,
+    NoteSummary, OrganizeNoteInput, ReclusterMapping, ReclusterProgress, ReclusterReport,
+    RecordingMeta, RelatedNote, RelatedNotesResult, SavedAttachment, SearchHit, SearchMode,
+    SearchQuery, StreamCard, StreamExplorerData, StreamExplorerNode, StreamMergeProposal,
+    StreamPage, StreamQuery, TaxonomyOverview, TimelineElevationPoint, TimelineMonth, TitleSource,
+    TopicInfo, TopicKeywordRule, TopicSource, TranscriptSegment, UndoAuditResult,
 };
+pub use organize::infer_note_kind;
+pub use query_parser::{parse_natural_query, ParsedNaturalQuery};
 pub use storage::release_unused_heap_memory;
 pub use templates::{
     apply_summary_to_body, build_meeting_summary_messages, build_summary_messages, delete_template,
@@ -187,7 +199,7 @@ mod tests {
             .unwrap();
         assert!(n2.meta.topics.contains(&"系统架构".to_string()));
 
-        // 新建两篇散乱主题笔记，测试无损重洗合并别名
+        // 新建散乱主题笔记，测试无损改流/合并别名（替代已下线的旧版全量重洗）
         let n3 = vault
             .create_note(CreateNoteInput {
                 body: "研究产品极简交互".into(),
@@ -196,57 +208,22 @@ mod tests {
             })
             .unwrap();
 
-        let report = vault
-            .recluster_topics(&[ReclusterMapping {
-                from: vec!["产品想法".into()],
-                to: "产品设计".into(),
-            }])
-            .unwrap();
-        assert_eq!(report.updated_notes, 1);
-        assert_eq!(report.skipped_locked_notes, 1);
+        let renamed = vault.rename_stream("产品想法", "产品设计").unwrap();
+        assert_eq!(renamed, 1);
         assert_eq!(
             vault.get_note(&n3.meta.id).unwrap().meta.topics,
             vec!["产品设计"]
+        );
+        // 锁定笔记不受影响
+        assert_eq!(
+            vault.get_note(&n1.meta.id).unwrap().meta.topics,
+            vec!["系统架构"]
         );
 
         // 关联旧笔记推荐
         let related = vault.related_notes(&n1.meta.id, 5).unwrap();
         assert!(!related.is_empty());
         assert_eq!(related[0].note.id, n2.meta.id);
-    }
-
-    #[test]
-    fn auto_recluster_groups_similar_redis_notes_without_touching_unrelated() {
-        let dir = tempdir().unwrap();
-        let vault = Vault::init(dir.path()).unwrap();
-
-        let r1 = vault
-            .create_note(CreateNoteInput {
-                body: "讨论 Redis 缓存穿透与过期策略设计方案".into(),
-                ..Default::default()
-            })
-            .unwrap();
-        let r2 = vault
-            .create_note(CreateNoteInput {
-                body: "Redis 主从复制和缓存雪崩排查笔记".into(),
-                ..Default::default()
-            })
-            .unwrap();
-        let other = vault
-            .create_note(CreateNoteInput {
-                body: "买一个人体工学显示器支架，写代码脖子太酸了".into(),
-                ..Default::default()
-            })
-            .unwrap();
-
-        let report = vault.recluster_topics(&[]).unwrap();
-        assert_eq!(report.updated_notes, 2);
-        let t1 = vault.get_note(&r1.meta.id).unwrap().meta.topics;
-        let t2 = vault.get_note(&r2.meta.id).unwrap().meta.topics;
-        let t_other = vault.get_note(&other.meta.id).unwrap().meta.topics;
-        assert!(!t1.is_empty());
-        assert_eq!(t1, t2);
-        assert!(t_other.is_empty());
     }
 
     #[test]
@@ -265,6 +242,129 @@ mod tests {
         let gc = vault.gc_assets(false).unwrap();
         assert_eq!(gc.removed_files.len(), 1);
         assert_eq!(gc.freed_bytes, 5);
+    }
+
+    #[test]
+    fn obsidian_import_flattens_dirs_rewrites_assets_and_preserves_timestamps() {
+        let vault_dir = tempdir().unwrap();
+        let obs = tempdir().unwrap();
+
+        // 1. 隐藏目录与空文件（应全部跳过）
+        std::fs::create_dir_all(obs.path().join(".obsidian")).unwrap();
+        std::fs::write(obs.path().join(".obsidian/ignore.md"), "should be skipped").unwrap();
+        std::fs::write(obs.path().join("空白.md"), "   \n\t ").unwrap();
+
+        // 2. 附件：全局 Attachment + 同名冲突图片 dup.jpg 位于两个子目录
+        std::fs::create_dir_all(obs.path().join("Attachment")).unwrap();
+        std::fs::write(obs.path().join("Attachment/pic.png"), b"global-png").unwrap();
+
+        std::fs::create_dir_all(obs.path().join("AI漫剧/边防旧事/场景/assets/17")).unwrap();
+        std::fs::create_dir_all(obs.path().join("AI漫剧/边防旧事/场景/assets/19")).unwrap();
+        std::fs::write(
+            obs.path().join("AI漫剧/边防旧事/场景/assets/17/dup.jpg"),
+            b"scene-17-bytes",
+        )
+        .unwrap();
+        std::fs::write(
+            obs.path().join("AI漫剧/边防旧事/场景/assets/19/dup.jpg"),
+            b"scene-19-bytes",
+        )
+        .unwrap();
+
+        // 3. 两层目录笔记：项目/深圳远邦/随手记.md（验证保留原标题 + 平铺为两个瀑布流 + 重复引用去重 + 代码块保护）
+        std::fs::create_dir_all(obs.path().join("项目/深圳远邦")).unwrap();
+        std::fs::write(
+            obs.path().join("项目/深圳远邦/随手记.md"),
+            concat!(
+                "项目调研随手记\n\n",
+                "![[pic.png]]\n",
+                "![[pic.png|697]]\n",
+                "![远端图](https://example.com/a.png)\n",
+                "```md\n",
+                "![[pic.png]]\n",
+                "```\n"
+            ),
+        )
+        .unwrap();
+
+        // 4. 三层目录笔记：按完整相对路径引用同名图 dup.jpg
+        std::fs::create_dir_all(obs.path().join("AI漫剧/边防旧事/场景")).unwrap();
+        std::fs::write(
+            obs.path().join("AI漫剧/边防旧事/场景/17-厨房.md"),
+            "厨房镜头描述\n![[AI漫剧/边防旧事/场景/assets/17/dup.jpg]]\n",
+        )
+        .unwrap();
+
+        let vault = Vault::init(vault_dir.path()).unwrap();
+        let opts = ImportOptions {
+            preserve_timestamps: true,
+            resolve_obsidian_embeds: true,
+            dir_topic_mode: DirTopicMode::AllLevels,
+            skip_hidden: true,
+            exclude_dirs: Vec::new(),
+            dry_run: true,
+        };
+
+        // 先演练：不得写入任何笔记或附件
+        let dry = vault.import_markdown_dir_with_options(obs.path(), &opts).unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.imported, 2);
+        assert_eq!(dry.skipped, 1); // 仅空白.md，.obsidian 被遍历层直接跳过
+        assert_eq!(dry.copied_assets, 2); // pic.png 去重算 1 个 + dup.jpg 算 1 个
+        assert!(dry.missing_assets.is_empty());
+        // 单流目录映射：取最具体子目录作唯一主瀑布流（项目/深圳远邦 -> 深圳远邦；AI漫剧/边防旧事/场景 -> 场景）
+        assert_eq!(dry.topics_summary.get("深圳远邦"), Some(&1));
+        assert_eq!(dry.topics_summary.get("场景"), Some(&1));
+        assert_eq!(dry.topics_summary.get("项目"), None);
+        assert!(vault.list_notes(&ListNotesFilter::default()).unwrap().is_empty());
+
+        // 正式导入
+        let mut real_opts = opts.clone();
+        real_opts.dry_run = false;
+        let report = vault
+            .import_markdown_dir_with_options(obs.path(), &real_opts)
+            .unwrap();
+        assert!(!report.dry_run);
+        assert_eq!(report.imported, 2);
+        assert_eq!(report.copied_assets, 2);
+        assert!(report.missing_assets.is_empty());
+
+        // 校验单流目录映射：「项目/深圳远邦/随手记.md」仅归入最具体主瀑布流「深圳远邦」
+        let client_notes = vault
+            .list_notes(&ListNotesFilter {
+                topic: Some("深圳远邦".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(client_notes.len(), 1);
+
+        let note1 = vault.get_note(&client_notes[0].id).unwrap();
+        assert_eq!(note1.meta.title, "随手记");
+        assert_eq!(note1.meta.topics, vec!["深圳远邦"]);
+        assert!(note1.meta.has_image);
+        assert!(note1.body.contains("![pic](../assets/"));
+        assert!(!note1.body.contains("|697"));
+        assert!(note1.body.contains("![远端图](https://example.com/a.png)"));
+        // 代码块内的 ![[pic.png]] 必须保持原样
+        assert!(note1.body.contains("```md\n![[pic.png]]\n```"));
+
+        // 校验同名冲突图 dup.jpg 精确搬运了 scene-17 那一份
+        let scene_notes = vault
+            .list_notes(&ListNotesFilter {
+                topic: Some("场景".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(scene_notes.len(), 1);
+        let note2 = vault.get_note(&scene_notes[0].id).unwrap();
+        assert!(note2.meta.has_image);
+        let asset_dir2 = vault.note_assets_dir(&note2.meta.id);
+        let copied_bytes = std::fs::read(asset_dir2.join("dup.jpg")).unwrap();
+        assert_eq!(copied_bytes, b"scene-17-bytes");
+
+        // 校验 Mote 的孤儿附件 GC 不会误删任何刚搬运的附件
+        let gc = vault.gc_assets(false).unwrap();
+        assert!(gc.removed_files.is_empty());
     }
 
     #[test]
@@ -299,12 +399,14 @@ mod tests {
             .unwrap();
         assert!(locked.meta.topics_locked);
 
-        // 1. 未配置 LLM：自动走本地规则+原型增强不报错
+        // 1. 未配置 LLM：自动走本地规则+原型增强不报错，且绝不改动 updated_at
+        std::thread::sleep(std::time::Duration::from_millis(10));
         let cfg_local = GlobalConfig::default();
         let org_local = vault.ai_organize_note(&note.meta.id, &cfg_local).unwrap();
         assert_eq!(org_local.meta.title, "我的自定义标题");
         assert_eq!(org_local.meta.topics, vec!["引擎研发"]);
         assert_eq!(org_local.body, body_text);
+        assert_eq!(org_local.meta.updated_at, locked.meta.updated_at);
         assert!(!org_local.meta.tags.is_empty());
 
         // 2. 未配置 LLM 的 ask_notes：输出结构化检索摘要与引用，不报错
@@ -487,11 +589,11 @@ mod tests {
         vault.touch_note(&n1.meta.id).unwrap();
         assert_eq!(vault.get_note(&n1.meta.id).unwrap().meta.version, v_before);
 
-        // 合并 n2 到 n1：正文与主题融合，n2 进回收站
+        // 合并 n2 到 n1：正文合并，按单流极简原则保留 target 主瀑布流「产品设计」，原 source 流「系统架构」降级保留为 tag，n2 进回收站
         let merged = vault.merge_notes(&n1.meta.id, &n2.meta.id).unwrap();
         assert!(merged.body.contains("系统架构调研"));
-        assert!(merged.meta.topics.contains(&"产品设计".to_string()));
-        assert!(merged.meta.topics.contains(&"系统架构".to_string()));
+        assert_eq!(merged.meta.topics, vec!["产品设计".to_string()]);
+        assert!(merged.meta.tags.contains(&"系统架构".to_string()));
         assert_eq!(vault.list_trash().unwrap().len(), 1);
 
         // 拆分卡片：原卡保留前半段，新卡继承主题与锁定态
@@ -529,7 +631,7 @@ mod tests {
         let vault = Vault::init(&vault_path).unwrap();
         let note = vault
             .create_note(CreateNoteInput {
-                body: "初始内容".into(),
+                body: "初始内容：关于并发写盘与元数据隔离的技术笔记".into(),
                 ..Default::default()
             })
             .unwrap();
@@ -601,8 +703,9 @@ mod tests {
                 .contains("用户刚刚补充的关键文字，绝不能被覆盖！"),
             "ai_organize_note must preserve concurrent body edits"
         );
-        assert_eq!(organized.meta.summary, "AI摘要");
-        assert!(organized.meta.topics.contains(&"工程实践".to_string()));
+        // 推理期间正文已被用户并发改写，必须放弃基于旧正文的过时 AI 摘要与分类，绝不覆写新内容元数据
+        assert_ne!(organized.meta.summary, "AI摘要");
+        assert!(!organized.meta.topics.contains(&"工程实践".to_string()));
     }
 
     #[test]
@@ -632,11 +735,13 @@ mod tests {
             .unwrap();
         assert_eq!(n2.meta.topics, vec!["Redis 架构"]);
 
-        // 3. 主动调用 ai_organize_note（无 LLM），纯文字无匹配流时应提炼核心概念词不交白卷
+        // 3. 克制留白策略（short_note_fallback_mode = uncategorized）：无 LLM 且无匹配已有流时绝不造 1 篇垃圾流；
+        //    而在默认 quick_notes 模式下，极短随手记直接本地秒归「随手记」
         let dir2 = tempdir().unwrap();
         let mut cfg2 = GlobalConfig::default();
         cfg2.vault_path = dir2.path().to_path_buf();
         cfg2.embedding_preset = EmbeddingPreset::LexicalOnly;
+        cfg2.short_note_fallback_mode = "uncategorized".into();
         let vault2 = Vault::open_with_config(&cfg2).unwrap();
         let plain = vault2
             .create_note(CreateNoteInput {
@@ -645,28 +750,59 @@ mod tests {
             })
             .unwrap();
         let organized = vault2.ai_organize_note(&plain.meta.id, &cfg2).unwrap();
-        assert!(!organized.meta.topics.is_empty());
+        assert!(
+            organized.meta.topics.is_empty(),
+            "restrained strategy should not mint 1-note noise stream without LLM"
+        );
+        assert!(
+            !organized.meta.tags.is_empty(),
+            "tags should still be extracted for high-recall search"
+        );
+
+        let mut cfg2_quick = cfg2.clone();
+        cfg2_quick.short_note_fallback_mode = "quick_notes".into();
+        let short_note = vault2
+            .create_note(CreateNoteInput {
+                body: "下午买牛奶".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let short_org = vault2
+            .ai_organize_note(&short_note.meta.id, &cfg2_quick)
+            .unwrap();
+        assert_eq!(short_org.meta.topics, vec!["随手记"]);
 
         // 4. 删除瀑布流：仅剥离流标签，卡片正文与文件完好保留在全部流中
-        let removed_topic = organized.meta.topics[0].clone();
-        let updated_cnt = vault2.delete_stream(&removed_topic).unwrap();
+        vault2
+            .organize_note(
+                &plain.meta.id,
+                OrganizeNoteInput {
+                    topics: Some(vec!["桌面外设".into()]),
+                    lock_topics: Some(true),
+                    force_override_locked: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let updated_cnt = vault2.delete_stream("桌面外设").unwrap();
         assert_eq!(updated_cnt, 1);
         let after = vault2.get_note(&plain.meta.id).unwrap();
         assert!(after.meta.topics.is_empty());
         assert_eq!(after.body.trim(), "今天研究了一下人体工学显示器支架");
 
-        // 5. 重命名瀑布流：无损替换归属标签，并在与已有目标名重合时自动去重
+        // 5. 重命名瀑布流（单流极简）：无损替换归属标签并保留/合并标签来源
         let n1 = vault2
             .create_note(CreateNoteInput {
                 body: "卡片 A".into(),
-                topics: Some(vec!["旧主题".into(), "保留主题".into()]),
+                topics: Some(vec!["旧主题".into()]),
+                lock_topics: true,
                 ..Default::default()
             })
             .unwrap();
         let n2 = vault2
             .create_note(CreateNoteInput {
                 body: "卡片 B".into(),
-                topics: Some(vec!["旧主题".into(), "新主题".into()]),
+                topics: Some(vec!["旧主题".into()]),
                 ..Default::default()
             })
             .unwrap();
@@ -674,7 +810,8 @@ mod tests {
         assert_eq!(renamed_cnt, 2);
         let r1 = vault2.get_note(&n1.meta.id).unwrap();
         let r2 = vault2.get_note(&n2.meta.id).unwrap();
-        assert_eq!(r1.meta.topics, vec!["新主题", "保留主题"]);
+        assert_eq!(r1.meta.topics, vec!["新主题"]);
+        assert_eq!(r1.meta.topic_sources.get("新主题"), Some(&TopicSource::Manual));
         assert_eq!(r2.meta.topics, vec!["新主题"]);
         assert_eq!(r1.body.trim(), "卡片 A");
     }
@@ -1134,6 +1271,8 @@ has_link: false
                 version: 1,
                 topics: vec![if idx % 2 == 0 { "架构" } else { "随笔" }.into()],
                 topics_locked: false,
+                topic_sources: std::collections::BTreeMap::new(),
+                note_kind: NoteKind::Note,
                 tags: vec![format!("tag{}", idx % 2)],
                 summary: format!("摘要 {}", idx),
                 has_image: false,
@@ -1413,88 +1552,207 @@ has_link: false
     }
 
     #[test]
-    fn recluster_topics_with_config_uses_llm_batch_naming_and_falls_back_gracefully() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
+    fn multi_hop_alias_resolution_is_consistent() {
+        let mut store = crate::model::TaxonomyStore::default();
+        store.aliases.insert("旧名A".into(), "中间名B".into());
+        store.aliases.insert("中间名B".into(), "最终名C".into());
+
+        assert_eq!(
+            crate::organize::resolve_topic_alias("旧名A", &store),
+            "最终名C"
+        );
+        assert_eq!(
+            crate::organize::normalize_topics(&["旧名A".into()], &store),
+            vec!["最终名C".to_string()]
+        );
+    }
+
+    #[test]
+    fn vec_changelog_batch_multi_note_syncs_without_pk_overwrite() {
+        use std::collections::BTreeMap;
 
         let dir = tempdir().unwrap();
         let vault = Vault::init(dir.path()).unwrap();
-
         let n1 = vault
             .create_note(CreateNoteInput {
-                title: Some("滤芯客户AI客服项目复盘".into()),
-                body: "客户AI知识库复盘与痛点讨论 [00:26] [00:38] [02:01] [02:21]".into(),
-                topics: Some(vec!["00 · 02".into()]),
+                body: "批量增量同步测试卡片一 AlphaVectorSync".into(),
+                topics: Some(vec!["旧流".into()]),
                 ..Default::default()
             })
             .unwrap();
         let n2 = vault
             .create_note(CreateNoteInput {
-                title: Some("AI客服知识库复盘会议记录 12/17 00:39".into()),
-                body: "客户AI知识库复盘和客服转写体验验证 [00:04] [00:12] [02:16]".into(),
-                topics: Some(vec!["00 · 02".into()]),
+                body: "批量增量同步测试卡片二 BetaVectorSync".into(),
+                topics: Some(vec!["旧流".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+        let n3 = vault
+            .create_note(CreateNoteInput {
+                body: "批量增量同步测试卡片三 GammaVectorSync".into(),
+                topics: Some(vec!["旧流".into()]),
                 ..Default::default()
             })
             .unwrap();
 
-        if let Ok(listener) = TcpListener::bind("127.0.0.1:0") {
-            let addr = listener.local_addr().unwrap();
-            let server = std::thread::spawn(move || {
-                if let Ok((mut stream, _)) = listener.accept() {
-                    let mut buf = [0u8; 8192];
-                    let _ = stream.read(&mut buf);
-                    let resp_body = serde_json::json!({
-                        "choices": [{
-                            "message": {
-                                "content": r#"{"names":["会议纪要"]}"#
-                            }
-                        }]
-                    })
-                    .to_string();
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        resp_body.len(),
-                        resp_body
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
-                    let _ = stream.flush();
-                    let _ = stream.shutdown(std::net::Shutdown::Write);
-                    let mut drain = [0u8; 256];
-                    while let Ok(n) = stream.read(&mut drain) {
-                        if n == 0 {
-                            break;
-                        }
-                    }
-                }
-            });
-
-            let mut cfg = GlobalConfig::default();
-            cfg.llm_base_url = Some(format!("http://{}/v1", addr));
-            cfg.llm_model = Some("mock-model".into());
-
-            let report = vault
-                .recluster_topics_with_config(&[], Some(&cfg), |_| {})
+        let ro_cache = new_shared_vector_cache();
+        let ro_db =
+            IndexDb::open_read_only(&vault.index_db_path(), std::sync::Arc::clone(&ro_cache))
                 .unwrap();
-            server.join().unwrap();
+        let emb = LocalLexicalEmbedder::default();
+        ro_db.ensure_vector_cache_loaded(emb.model_id()).unwrap();
+        assert_eq!(ro_cache.read().unwrap().ids.len(), 3);
 
-            assert_eq!(report.updated_notes, 2);
-            let r1 = vault.get_note(&n1.meta.id).unwrap();
-            let r2 = vault.get_note(&n2.meta.id).unwrap();
-            assert_eq!(r1.meta.topics, vec!["会议纪要"]);
-            assert_eq!(r2.meta.topics, vec!["会议纪要"]);
-        }
-
-        // LLM 不可达时应平滑降级到本地命名，且绝不产生 00/02
-        let mut cfg_down = GlobalConfig::default();
-        cfg_down.llm_base_url = Some("http://127.0.0.1:9/v1".into());
-        cfg_down.llm_model = Some("unreachable".into());
-        let report_fb = vault
-            .recluster_topics_with_config(&[], Some(&cfg_down), |_| {})
+        // 单事务批量更新 3 篇笔记（同 rev），验证 vec_changelog 复合主键 (rev, note_id) 不覆盖前 N-1 条
+        let rw_db = IndexDb::open(&vault.index_db_path()).unwrap();
+        let mut src_map = BTreeMap::new();
+        src_map.insert("新流".to_string(), TopicSource::Manual);
+        rw_db
+            .update_notes_topics_batch(&[
+                NoteTopicBatchUpdate {
+                    id: n1.meta.id.clone(),
+                    topics: vec!["新流".into()],
+                    topic_sources: src_map.clone(),
+                    topics_locked: true,
+                    version: n1.meta.version + 1,
+                    content_hash: "h1".into(),
+                },
+                NoteTopicBatchUpdate {
+                    id: n2.meta.id.clone(),
+                    topics: vec!["新流".into()],
+                    topic_sources: src_map.clone(),
+                    topics_locked: true,
+                    version: n2.meta.version + 1,
+                    content_hash: "h2".into(),
+                },
+                NoteTopicBatchUpdate {
+                    id: n3.meta.id.clone(),
+                    topics: vec!["新流".into()],
+                    topic_sources: src_map,
+                    topics_locked: true,
+                    version: n3.meta.version + 1,
+                    content_hash: "h3".into(),
+                },
+            ])
             .unwrap();
-        assert!(report_fb.scanned_notes >= 2);
-        let f1 = vault.get_note(&n1.meta.id).unwrap();
-        assert!(!f1.meta.topics.is_empty());
-        assert!(!f1.meta.topics[0].contains("00") && !f1.meta.topics[0].contains("02"));
+
+        ro_db.ensure_vector_cache_loaded(emb.model_id()).unwrap();
+        let guard = ro_cache.read().unwrap();
+        for id in [&n1.meta.id, &n2.meta.id, &n3.meta.id] {
+            let row = guard.id_to_row[id];
+            assert_eq!(guard.topics_by_row[row], vec!["新流"]);
+        }
+    }
+
+    #[test]
+    fn taxonomy_overview_handles_quotes_and_backslashes_in_stream_name() {
+        let dir = tempdir().unwrap();
+        let vault = Vault::init(dir.path()).unwrap();
+        let special_stream = r#"AI "Agent" \ Lab"#;
+        vault
+            .create_note(CreateNoteInput {
+                body: "测试包含双引号与反斜杠的瀑布流名称不会触发 json_extract 崩溃".into(),
+                topics: Some(vec![special_stream.into()]),
+                lock_topics: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let overview = vault.list_taxonomy().unwrap();
+        let info = overview
+            .active_topics
+            .iter()
+            .find(|t| t.name == special_stream)
+            .expect("special stream should be listed without SQL JSON path error");
+        assert!(info.has_manual_or_imported);
+    }
+
+    #[test]
+    fn single_stream_explorer_and_rename_merge_streams() {
+        let dir = tempdir().unwrap();
+        let mut cfg = GlobalConfig::default();
+        cfg.vault_path = dir.path().to_path_buf();
+        cfg.embedding_preset = EmbeddingPreset::LexicalOnly;
+        cfg.pinned_streams = vec!["远邦".into(), "待跟进空流".into()];
+        let vault = Vault::open_with_config(&cfg).unwrap();
+
+        let n1 = vault
+            .create_note(CreateNoteInput {
+                title: Some("远邦销售流程会议纪要".into()),
+                body: "## 会议纪要\n讨论远邦销售流程与报价审批节点\n- [ ] 输出方案".into(),
+                topics: Some(vec!["远邦".into()]),
+                lock_topics: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let n2 = vault
+            .create_note(CreateNoteInput {
+                title: Some("远邦销售流程二期梳理".into()),
+                body: "细化远邦销售流程字段与权限校验".into(),
+                topics: Some(vec!["销售流程需求".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+        let n3 = vault
+            .create_note(CreateNoteInput {
+                title: Some("远邦日常运维巡检".into()),
+                body: "远邦服务器巡检状态正常".into(),
+                topics: Some(vec!["远邦".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+        let _n4 = vault
+            .create_note(CreateNoteInput {
+                title: Some("滤芯客户需求".into()),
+                body: "滤芯客户销售流程需求初稿".into(),
+                topics: Some(vec!["销售流程需求".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 1. 瀑布流全景台聚合（无筛选：星海总览）
+        let exp_all = vault.get_stream_explorer(None, &[], false, None, None).unwrap();
+        assert_eq!(exp_all.total_notes, 4);
+        assert_eq!(exp_all.matched_notes, 4);
+        assert!(exp_all.preview_notes.is_empty());
+
+        let yb_node = exp_all.streams.iter().find(|s| s.name == "远邦").unwrap();
+        assert_eq!(yb_node.note_count, 2);
+        assert_eq!(yb_node.matched_count, 2);
+        assert_eq!(yb_node.todo_count, 1);
+        assert_eq!(yb_node.meeting_count, 1);
+        assert!(yb_node.pinned);
+        assert!(!yb_node.archived);
+        assert_eq!(yb_node.sparkline.len(), 6);
+        assert_eq!(yb_node.sparkline.iter().sum::<u32>(), 2);
+
+        // 置顶空流也出现在全景台
+        assert!(exp_all
+            .streams
+            .iter()
+            .any(|s| s.name == "待跟进空流" && s.pinned && s.note_count == 0));
+
+        // 2. 方案 B 单星预览
+        let exp_sel = vault
+            .get_stream_explorer(None, &["远邦".into()], false, None, None)
+            .unwrap();
+        assert_eq!(exp_sel.selected_topics, vec!["远邦"]);
+        assert_eq!(exp_sel.matched_notes, 2);
+        assert_eq!(exp_sel.preview_notes.len(), 2);
+
+        // 3. 瀑布流全景台（关键词搜索）
+        let exp_q = vault.get_stream_explorer(Some("巡检"), &[], false, None, None).unwrap();
+        assert!(exp_q.matched_notes >= 1);
+        assert!(exp_q.preview_notes.iter().any(|p| p.id == n3.meta.id));
+
+        // 4. 拖拽合并流（rename_stream）：把「销售流程需求」合并到「远邦」
+        let merged_cnt = vault.rename_stream("销售流程需求", "远邦").unwrap();
+        assert_eq!(merged_cnt, 2); // n2, n4
+        let n1_after = vault.get_note(&n1.meta.id).unwrap();
+        assert!(n1_after.meta.topics_locked);
+        assert_eq!(n1_after.meta.topics, vec!["远邦"]);
+        let n2_after = vault.get_note(&n2.meta.id).unwrap();
+        assert_eq!(n2_after.meta.topics, vec!["远邦"]);
     }
 
     #[test]
@@ -1904,5 +2162,1341 @@ has_link: false
         assert_eq!(query_hits.len(), 1);
         assert_eq!(query_hits[0].note.id, uncategorized.meta.id);
         assert_ne!(query_hits[0].note.id, categorized.meta.id);
+    }
+
+    #[test]
+    fn note_kind_inference_frontmatter_cleanliness_and_sql_filters() {
+        let dir = tempdir().unwrap();
+        let vault = Vault::init(dir.path()).unwrap();
+
+        let shared_topic = Some(vec!["研发".to_string()]);
+
+        // 1. Meeting
+        let n_meeting = vault
+            .create_note(CreateNoteInput {
+                title: Some("研发周会纪要".into()),
+                body: "参会人：全体研发\n议程：核对检索过滤 KindFilterToken 进展".into(),
+                topics: shared_topic.clone(),
+                lock_topics: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(n_meeting.meta.note_kind, NoteKind::Meeting);
+
+        // 2. Todo
+        let n_todo = vault
+            .create_note(CreateNoteInput {
+                title: Some("本周待办清单".into()),
+                body: "- [ ] 完成 KindFilterToken SQL 索引\n- [ ] 补齐回归测试".into(),
+                topics: shared_topic.clone(),
+                lock_topics: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(n_todo.meta.note_kind, NoteKind::Todo);
+
+        // 3. Reference
+        let n_ref = vault
+            .create_note(CreateNoteInput {
+                title: Some("SQLite 参考资料".into()),
+                body: "https://sqlite.org/fts5.html\n> KindFilterToken 摘录参考".into(),
+                topics: shared_topic.clone(),
+                lock_topics: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(n_ref.meta.note_kind, NoteKind::Reference);
+
+        // 4. Idea
+        let n_idea = vault
+            .create_note(CreateNoteInput {
+                body: "随手想法：用 KindFilterToken 在卡片上轻展示形态图标。".into(),
+                topics: shared_topic.clone(),
+                lock_topics: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(n_idea.meta.note_kind, NoteKind::Idea);
+
+        // 5. Note（长普通笔记，Frontmatter 不应写出 note_kind 字段）
+        let long_body = format!(
+            "关于 KindFilterToken 的长篇分析与工程沉淀。{}",
+            "这段正文用于验证普通长笔记归类为默认形态并且保持前导元数据完全干净。".repeat(8)
+        );
+        let n_note = vault
+            .create_note(CreateNoteInput {
+                title: Some("系统设计详述".into()),
+                body: long_body,
+                topics: shared_topic.clone(),
+                lock_topics: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(n_note.meta.note_kind, NoteKind::Note);
+        let note_raw = std::fs::read_to_string(&n_note.path).unwrap();
+        assert!(
+            !note_raw.contains("note_kind:"),
+            "default NoteKind::Note must be omitted from frontmatter, got:\n{}",
+            note_raw
+        );
+        let meeting_raw = std::fs::read_to_string(&n_meeting.path).unwrap();
+        assert!(meeting_raw.contains("note_kind: meeting"));
+
+        // 6. list_notes 按 note_kind 过滤
+        let meetings = vault
+            .list_notes(&ListNotesFilter {
+                note_kind: Some(NoteKind::Meeting),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(meetings.len(), 1);
+        assert_eq!(meetings[0].id, n_meeting.meta.id);
+        assert_eq!(meetings[0].note_kind, NoteKind::Meeting);
+
+        // 7. list_stream 在叠加 topic 时必须从 list_stream_topic_fast 回退完整 SQL 路径并精准过滤 note_kind
+        let stream_todos = vault
+            .list_stream(&StreamQuery {
+                topic: Some("研发".into()),
+                note_kind: Some(NoteKind::Todo),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(stream_todos.total_matched, 1);
+        assert_eq!(stream_todos.items.len(), 1);
+        assert_eq!(stream_todos.items[0].note.id, n_todo.meta.id);
+        assert_eq!(stream_todos.items[0].note.note_kind, NoteKind::Todo);
+
+        // 8. search_notes（Keyword / Semantic / Hybrid）均精准按 note_kind 过滤
+        for mode in [SearchMode::Keyword, SearchMode::Semantic, SearchMode::Hybrid] {
+            let hits = vault
+                .search_notes(&SearchQuery {
+                    query: "KindFilterToken".into(),
+                    note_kind: Some(NoteKind::Reference),
+                    mode,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(hits.len(), 1, "mode={:?}", mode);
+            assert_eq!(hits[0].note.id, n_ref.meta.id);
+            assert_eq!(hits[0].note.note_kind, NoteKind::Reference);
+        }
+    }
+
+    #[test]
+    fn recording_transcript_sets_and_resets_meeting_kind() {
+        let dir = tempdir().unwrap();
+        let vault = Vault::init(dir.path()).unwrap();
+
+        // 1. 挂载录音（attach_recording）：设为 Meeting
+        let n1 = vault
+            .create_note(CreateNoteInput {
+                body: "随手记两句".into(),
+                topics: Some(vec!["远邦".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(n1.meta.note_kind, NoteKind::Idea);
+
+        let rec1_id = "rec-20261218-090000-aa01".to_string();
+        let rec1_dir = vault.note_recordings_dir(&n1.meta.id);
+        std::fs::create_dir_all(&rec1_dir).unwrap();
+        let audio1_rel = format!(".mote/recordings/{}/{}.m4a", n1.meta.id, rec1_id);
+        let trans1_rel = format!(".mote/recordings/{}/{}.transcript.md", n1.meta.id, rec1_id);
+        std::fs::write(vault.root().join(&audio1_rel), b"fake-m4a").unwrap();
+        let segs1 = vec![TranscriptSegment {
+            start_ms: 0,
+            end_ms: 5000,
+            track: AudioTrack::Other,
+            text: "今天主要同步一下远邦那边的发货排期".into(),
+        }];
+        std::fs::write(
+            vault.root().join(&trans1_rel),
+            format_transcript_markdown(&segs1),
+        )
+        .unwrap();
+
+        let attached1 = vault
+            .attach_recording(
+                &n1.meta.id,
+                RecordingMeta {
+                    id: rec1_id.clone(),
+                    created_at: chrono::Local::now(),
+                    duration_secs: 60,
+                    audio_rel_path: audio1_rel,
+                    transcript_rel_path: trans1_rel,
+                    dual_track: false,
+                    template_id: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(attached1.meta.note_kind, NoteKind::Meeting);
+
+        // 2. replace_recording_transcript 不改 version 且保持 Meeting
+        let ver_before = attached1.meta.version;
+        let segs2 = vec![TranscriptSegment {
+            start_ms: 0,
+            end_ms: 8000,
+            track: AudioTrack::Me,
+            text: "刚才确认了对账单数字，明天回传".into(),
+        }];
+        vault
+            .replace_recording_transcript(&n1.meta.id, &rec1_id, &segs2)
+            .unwrap();
+
+        let reloaded = vault.get_note(&n1.meta.id).unwrap();
+        assert_eq!(reloaded.meta.version, ver_before);
+        assert_eq!(reloaded.meta.note_kind, NoteKind::Meeting);
+
+        // 全量 reindex 后形态与瀑布流依然持久保留
+        vault.reindex().unwrap();
+        let after_reindex = vault
+            .list_notes(&ListNotesFilter {
+                topic: Some("远邦".into()),
+                note_kind: Some(NoteKind::Meeting),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(after_reindex.len(), 1);
+
+        // 3. 删除录音后 note_kind 按正文重算回非 Meeting
+        let after_del = vault.delete_recording(&n1.meta.id, &rec1_id).unwrap();
+        assert!(!after_del.meta.has_audio);
+        assert_ne!(after_del.meta.note_kind, NoteKind::Meeting);
+    }
+
+    #[test]
+    fn ask_notes_natural_query_decomposes_time_multi_topics_kind_and_falls_back() {
+        use chrono::{Datelike, Local, LocalResult, NaiveDate, TimeZone};
+        use crate::frontmatter::{parse_note_file, serialize_note_file};
+
+        let dir = tempdir().unwrap();
+        let vault = Vault::init(dir.path()).unwrap();
+
+        let now = Local::now();
+        let (last_y, last_m) = if now.month() == 1 {
+            (now.year() - 1, 12)
+        } else {
+            (now.year(), now.month() - 1)
+        };
+        let last_month_naive = NaiveDate::from_ymd_opt(last_y, last_m, 15)
+            .unwrap()
+            .and_hms_opt(10, 30, 0)
+            .unwrap();
+        let last_month_dt = match Local.from_local_datetime(&last_month_naive) {
+            LocalResult::Single(dt) => dt,
+            LocalResult::Ambiguous(dt, _) => dt,
+            LocalResult::None => now - chrono::Duration::days(30),
+        };
+
+        // 目标笔记 A：上个月 + 销售流程需求 + 会议纪要 + 远邦导出需求（单流极简：1 个主瀑布流，多维实体在正文/tags）
+        let target = vault
+            .create_note(CreateNoteInput {
+                title: Some("远邦需求沟通会议纪要".into()),
+                body: "## 会议纪要\n与远邦讨论批量导出 Excel 报表需求，确定下周联调。".into(),
+                topics: Some(vec!["销售流程需求".into()]),
+                tags: Some(vec!["远邦".into()]),
+                lock_topics: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(target.meta.note_kind, NoteKind::Meeting);
+
+        // 干扰笔记 B：本月 + 销售流程需求 + 会议纪要（时间不在上个月）
+        let _this_month = vault
+            .create_note(CreateNoteInput {
+                title: Some("远邦本月例会会议纪要".into()),
+                body: "## 会议纪要\n与远邦复盘本月导出需求排期。".into(),
+                topics: Some(vec!["销售流程需求".into()]),
+                lock_topics: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 干扰笔记 C：上个月 + 星河科技 + 会议纪要（非销售流程需求流，且不是远邦）
+        let other_stream = vault
+            .create_note(CreateNoteInput {
+                title: Some("星河需求会议纪要".into()),
+                body: "## 会议纪要\n与星河科技确认财务导出需求接口。".into(),
+                topics: Some(vec!["星河科技".into()]),
+                lock_topics: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 将笔记 A 与 C 的落盘时间回拨到上个月 15 号，并重建索引模拟历史数据
+        for id in [&target.meta.id, &other_stream.meta.id] {
+            let path = vault.note_path(id);
+            let raw = std::fs::read_to_string(&path).unwrap();
+            let (meta_opt, body) = parse_note_file(&raw).unwrap();
+            let mut meta = meta_opt.expect("expected note frontmatter");
+            meta.created_at = last_month_dt;
+            meta.updated_at = last_month_dt;
+            let serialized = serialize_note_file(&meta, &body).unwrap();
+            std::fs::write(&path, serialized).unwrap();
+        }
+        vault.reindex().unwrap();
+
+        let cfg = GlobalConfig::default();
+
+        // 1. 自然语言单流拆解：提取最长匹配的 1 个主瀑布流「销售流程需求」+ 会议形态，其余词留在 semantic_query
+        let resp = vault
+            .ask_notes("上个月和远邦开会提的销售流程需求导出需求", 5, &cfg)
+            .unwrap();
+        let parsed = resp
+            .parsed_query
+            .as_ref()
+            .expect("expected parsed_query metadata");
+        assert_eq!(parsed.topics, vec!["销售流程需求"]);
+        assert_eq!(parsed.note_kind_hint.as_deref(), Some("meeting"));
+        assert_eq!(parsed.time_label.as_deref(), Some("上个月"));
+        assert!(parsed.semantic_query.contains("远邦"));
+        assert!(parsed.semantic_query.contains("导出需求"));
+        assert_eq!(resp.citations.len(), 1);
+        assert_eq!(resp.citations[0].note_id, target.meta.id);
+
+        // 2. 结构化条件无命中时自动降级兜底
+        let fallback_resp = vault
+            .ask_notes("去年和远邦开会提的导出需求", 5, &cfg)
+            .unwrap();
+        let fallback_parsed = fallback_resp
+            .parsed_query
+            .as_ref()
+            .expect("expected parsed_query on fallback");
+        assert_eq!(fallback_parsed.time_label.as_deref(), Some("去年"));
+        assert!(
+            !fallback_resp.citations.is_empty(),
+            "fallback hybrid search should return related notes when strict filter matches nothing"
+        );
+    }
+
+    #[test]
+    fn recording_deterministically_attaches_meeting_topic_and_respects_lock() {
+        let dir = tempdir().unwrap();
+        let vault = Vault::init(dir.path()).unwrap();
+
+        let make_rec = |id: &str| RecordingMeta {
+            id: id.to_string(),
+            created_at: chrono::Local::now(),
+            duration_secs: 60,
+            audio_rel_path: format!(".mote/recordings/n/{}.m4a", id),
+            transcript_rel_path: format!(".mote/recordings/n/{}.transcript.md", id),
+            dual_track: false,
+            template_id: None,
+        };
+
+        // 1. 空白未归流笔记挂载录音 -> 单流兜底归入「会议纪要」
+        let n_blank = vault
+            .create_note(CreateNoteInput {
+                title: Some("周会录音".into()),
+                body: "讨论本周排期与交付进展".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let blank_attach = vault
+            .attach_recording(&n_blank.meta.id, make_rec("rec-20261218-100000-0001"))
+            .unwrap();
+        assert!(blank_attach.meta.has_audio);
+        assert_eq!(blank_attach.meta.note_kind, NoteKind::Meeting);
+        assert_eq!(blank_attach.meta.topics, vec!["会议纪要"]);
+
+        // 2. 已有主瀑布流的笔记挂载录音 -> 单流极简原则：不强插第二个流，ai_organize_note 也严格单流
+        let n_proj = vault
+            .create_note(CreateNoteInput {
+                title: Some("项目录音测试".into()),
+                body: "与远邦客户沟通交付进度".into(),
+                topics: Some(vec!["远邦".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+        let after_attach = vault
+            .attach_recording(&n_proj.meta.id, make_rec("rec-20261218-100000-0002"))
+            .unwrap();
+        assert!(after_attach.meta.has_audio);
+        assert_eq!(after_attach.meta.note_kind, NoteKind::Meeting);
+        assert_eq!(after_attach.meta.topics, vec!["远邦"]);
+
+        let cfg = GlobalConfig::default();
+        let after_ai = vault.ai_organize_note(&n_proj.meta.id, &cfg).unwrap();
+        assert!(after_ai.meta.topics.len() <= 1);
+
+        // 3. 已锁定的笔记 -> attach_recording 与 ai_organize_note 均绝不改动 topics
+        let n_locked = vault
+            .create_note(CreateNoteInput {
+                title: Some("锁定录音测试".into()),
+                body: "锁定笔记里的录音".into(),
+                topics: Some(vec!["个人随想".into()]),
+                lock_topics: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let locked_after_attach = vault
+            .attach_recording(&n_locked.meta.id, make_rec("rec-20261218-100001-0003"))
+            .unwrap();
+        assert!(locked_after_attach.meta.topics_locked);
+        assert_eq!(locked_after_attach.meta.topics, vec!["个人随想"]);
+
+        let locked_after_ai = vault.ai_organize_note(&n_locked.meta.id, &cfg).unwrap();
+        assert_eq!(locked_after_ai.meta.topics, vec!["个人随想"]);
+    }
+
+    #[test]
+    fn search_soft_topics_recalls_untagged_notes_after_exact_hits() {
+        let dir = tempdir().unwrap();
+        let vault = Vault::init(dir.path()).unwrap();
+
+        // 精确命中：同时打了「远邦」且正文含「报价单」
+        let n_exact = vault
+            .create_note(CreateNoteInput {
+                title: Some("远邦报价单评审".into()),
+                body: "远邦一季度报价单审批通过".into(),
+                topics: Some(vec!["远邦".into()]),
+                lock_topics: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 漏打标签：正文含「远邦」和「报价单」，但 topics 漏掉了「远邦」
+        let n_soft = vault
+            .create_note(CreateNoteInput {
+                title: Some("客户沟通速记".into()),
+                body: "昨天和远邦讨论了新的报价单阶梯方案".into(),
+                topics: Some(vec!["日常随记".into()]),
+                lock_topics: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 回收站笔记：即使包含关键词也绝不能被软召回
+        let n_trash = vault
+            .create_note(CreateNoteInput {
+                title: Some("作废报价单".into()),
+                body: "远邦旧版报价单已废弃".into(),
+                topics: Some(vec!["日常随记".into()]),
+                lock_topics: true,
+                ..Default::default()
+            })
+            .unwrap();
+        vault.trash_note(&n_trash.meta.id).unwrap();
+
+        // 1. 严格模式（默认 soft_topics = false）只返回精确命中
+        let strict_hits = vault
+            .search_notes(&SearchQuery {
+                query: "报价单".into(),
+                topics: vec!["远邦".into()],
+                mode: SearchMode::Hybrid,
+                soft_topics: false,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(strict_hits.len(), 1);
+        assert_eq!(strict_hits[0].note.id, n_exact.meta.id);
+        assert!(!strict_hits[0].soft_matched);
+
+        // 2. 软排序模式（soft_topics = true）：精确命中排前（soft_matched=false），漏标笔记排后（soft_matched=true）
+        let soft_hits = vault
+            .search_notes(&SearchQuery {
+                query: "报价单".into(),
+                topics: vec!["远邦".into()],
+                mode: SearchMode::Hybrid,
+                soft_topics: true,
+                limit: Some(10),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(soft_hits.len(), 2);
+        assert_eq!(soft_hits[0].note.id, n_exact.meta.id);
+        assert!(!soft_hits[0].soft_matched);
+        assert_eq!(soft_hits[1].note.id, n_soft.meta.id);
+        assert!(soft_hits[1].soft_matched);
+        assert!(!soft_hits.iter().any(|h| h.note.id == n_trash.meta.id));
+
+        // 3. 空关键词 + soft_topics = true：用目标流名作为软查询词召回漏标笔记
+        let empty_q_soft = vault
+            .search_notes(&SearchQuery {
+                query: "".into(),
+                topics: vec!["远邦".into()],
+                mode: SearchMode::Hybrid,
+                soft_topics: true,
+                limit: Some(10),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(empty_q_soft.len() >= 2);
+        assert_eq!(empty_q_soft[0].note.id, n_exact.meta.id);
+        assert!(!empty_q_soft[0].soft_matched);
+        let soft_entry = empty_q_soft
+            .iter()
+            .find(|h| h.note.id == n_soft.meta.id)
+            .expect("漏打标签的远邦笔记应被软召回");
+        assert!(soft_entry.soft_matched);
+    }
+
+    #[test]
+    fn stream_explorer_supports_time_range_elevation_and_related_fallback() {
+        use chrono::{Local, LocalResult, NaiveDate, TimeZone};
+
+        let dir = tempdir().unwrap();
+        let vault = Vault::init(dir.path()).unwrap();
+
+        let make_dt = |y: i32, m: u32, d: u32| {
+            let naive = NaiveDate::from_ymd_opt(y, m, d)
+                .unwrap()
+                .and_hms_opt(10, 30, 0)
+                .unwrap();
+            match Local.from_local_datetime(&naive) {
+                LocalResult::Single(dt) => dt,
+                LocalResult::Ambiguous(a, _) => a,
+                LocalResult::None => Local::now(),
+            }
+        };
+
+        let write_dated_note = |id: &str, title: &str, body: &str, topics: Vec<&str>, y, m, d| {
+            let dt = make_dt(y, m, d);
+            let meta = NoteMeta {
+                id: id.to_string(),
+                title: title.to_string(),
+                title_source: TitleSource::User,
+                created_at: dt,
+                updated_at: dt,
+                deleted_at: None,
+                version: 1,
+                topics: topics.into_iter().map(String::from).collect(),
+                topics_locked: true,
+                topic_sources: std::collections::BTreeMap::new(),
+                note_kind: NoteKind::Note,
+                tags: Vec::new(),
+                summary: title.to_string(),
+                has_image: false,
+                has_code: false,
+                has_todo: false,
+                has_link: false,
+                has_audio: false,
+                recordings: Vec::new(),
+            };
+            let raw = crate::frontmatter::serialize_note_file(&meta, body).unwrap();
+            let path = vault.notes_dir().join(format!("{}.md", id));
+            crate::storage::write_atomic(&path, raw.as_bytes()).unwrap();
+        };
+
+        // 2026-01：1 篇精确命中「远邦 + 交付」
+        write_dated_note(
+            "20260110-103000-aa01",
+            "远邦一月交付启动",
+            "远邦项目一月交付排期与里程碑",
+            vec!["远邦", "交付"],
+            2026,
+            1,
+            10,
+        );
+        // 2026-02：1 篇精确命中「远邦 + 交付」，1 篇漏标但正文中明确写「远邦 交付」的兜底候选
+        write_dated_note(
+            "20260215-103000-aa02",
+            "远邦二月交付复盘",
+            "远邦二月交付风险与验收清单",
+            vec!["远邦", "交付"],
+            2026,
+            2,
+            15,
+        );
+        write_dated_note(
+            "20260220-103000-aa03",
+            "二月客户沟通记录",
+            "今天和远邦客户确认了二月交付验收标准",
+            vec!["日常随记"],
+            2026,
+            2,
+            20,
+        );
+        // 2026-03：1 篇「架构」笔记
+        write_dated_note(
+            "20260305-103000-aa04",
+            "索引架构优化",
+            "SQLite WAL 与 FTS5 性能基准",
+            vec!["架构"],
+            2026,
+            3,
+            5,
+        );
+
+        vault.reindex().unwrap();
+
+        // 1. 无筛选：验证 timeline_elevation 按月升序累加 & first_seen_at
+        let exp_all = vault
+            .get_stream_explorer(None, &[], true, None, None)
+            .unwrap();
+        assert_eq!(exp_all.total_notes, 4);
+        assert_eq!(exp_all.timeline_elevation.len(), 3);
+        assert_eq!(exp_all.timeline_elevation[0].label, "2026.01");
+        assert_eq!(exp_all.timeline_elevation[0].start_date, "2026-01-01");
+        assert_eq!(exp_all.timeline_elevation[0].end_date, "2026-01-31");
+        assert_eq!(exp_all.timeline_elevation[0].new_count, 1);
+        assert_eq!(exp_all.timeline_elevation[0].cumulative_count, 1);
+
+        assert_eq!(exp_all.timeline_elevation[1].label, "2026.02");
+        assert_eq!(exp_all.timeline_elevation[1].end_date, "2026-02-28");
+        assert_eq!(exp_all.timeline_elevation[1].new_count, 2);
+        assert_eq!(exp_all.timeline_elevation[1].cumulative_count, 3);
+
+        assert_eq!(exp_all.timeline_elevation[2].label, "2026.03");
+        assert_eq!(exp_all.timeline_elevation[2].new_count, 1);
+        assert_eq!(exp_all.timeline_elevation[2].cumulative_count, 4);
+
+        let yb = exp_all.streams.iter().find(|s| s.name == "远邦").unwrap();
+        assert!(yb
+            .first_seen_at
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("2026-01-10"));
+
+        // 2. 选中单星「远邦」并限定 2026-02 时间区间：
+        //    matched_notes 应只含 2 月精确命中 aa02，related_notes 应兜底召回 2 月漏标笔记 aa03 且不含 1 月的 aa01
+        let exp_feb = vault
+            .get_stream_explorer(
+                None,
+                &["远邦".into()],
+                true,
+                Some("2026-02-01"),
+                Some("2026-02-28"),
+            )
+            .unwrap();
+        assert_eq!(exp_feb.matched_notes, 1);
+        assert_eq!(exp_feb.preview_notes.len(), 1);
+        assert_eq!(exp_feb.preview_notes[0].id, "20260215-103000-aa02");
+        assert!(exp_feb
+            .related_notes
+            .iter()
+            .any(|n| n.id == "20260220-103000-aa03"));
+        assert!(!exp_feb
+            .related_notes
+            .iter()
+            .any(|n| n.id == "20260215-103000-aa02" || n.id == "20260110-103000-aa01"));
+        assert!(exp_feb.related_notes.len() <= 8);
+        // 时间区间过滤下 timeline_elevation 仍返回全库真实月度走势
+        assert_eq!(exp_feb.timeline_elevation.len(), 3);
+    }
+
+    #[test]
+    fn word_boundary_stream_match_prevents_ai_email_false_positive() {
+        let dir = tempdir().unwrap();
+        let mut cfg = GlobalConfig::default();
+        cfg.vault_path = dir.path().to_path_buf();
+        cfg.embedding_preset = EmbeddingPreset::LexicalOnly;
+        cfg.pinned_streams = vec!["AI".into(), "Go".into()];
+
+        let vault = Vault::open_with_config(&cfg).unwrap();
+        // email / detail / Google / good 绝不能触发 AI / Go 瀑布流误匹配
+        let false_pos = vault
+            .create_note(CreateNoteInput {
+                body: "Check email detail on Google and have a good weekend".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            !false_pos.meta.topics.contains(&"AI".to_string())
+                && !false_pos.meta.topics.contains(&"Go".to_string()),
+            "ASCII short stream names must respect word boundaries, got {:?}",
+            false_pos.meta.topics
+        );
+
+        // 真正独立出现词 AI 的笔记应精准命中
+        let true_pos = vault
+            .create_note(CreateNoteInput {
+                body: "Today we reviewed our AI agent roadmap and evaluation metrics".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            true_pos.meta.topics.contains(&"AI".to_string()),
+            "standalone AI token should match AI stream, got {:?}",
+            true_pos.meta.topics
+        );
+    }
+
+    #[test]
+    fn organize_note_clear_topics_unlocks_and_records_negative_correction_and_keywords() {
+        let dir = tempdir().unwrap();
+        let mut cfg = GlobalConfig::default();
+        cfg.vault_path = dir.path().to_path_buf();
+        cfg.embedding_preset = EmbeddingPreset::LexicalOnly;
+
+        let vault = Vault::open_with_config(&cfg).unwrap();
+        let created = vault
+            .create_note(CreateNoteInput {
+                title: Some("季度财报复盘".into()),
+                body: "梳理现金流、毛利率与应收账款周转天数，复盘利润率变化".into(),
+                topics: Some(vec!["做菜".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 1. 人工纠偏从「做菜」改为「财务分析」并锁定：应同时沉淀负样本 removed_topics 与正向 topic_keywords
+        let fixed = vault
+            .organize_note(
+                &created.meta.id,
+                OrganizeNoteInput {
+                    topics: Some(vec!["财务分析".into()]),
+                    lock_topics: Some(true),
+                    force_override_locked: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(fixed.meta.topics, vec!["财务分析"]);
+        assert!(fixed.meta.topics_locked);
+
+        let store = crate::organize::load_taxonomy_store(&vault.taxonomy_path()).unwrap();
+        let corr = store
+            .corrections
+            .iter()
+            .find(|c| c.note_id == created.meta.id)
+            .expect("correction should be recorded");
+        assert_eq!(corr.topics, vec!["财务分析"]);
+        assert_eq!(corr.removed_topics, vec!["做菜"]);
+        assert!(
+            store
+                .topic_keywords
+                .get("财务分析")
+                .map(|kws| !kws.is_empty())
+                .unwrap_or(false),
+            "topic_keywords should be automatically populated from corrections"
+        );
+
+        // 2. 删光错分类时即便传入 lock_topics=Some(true)，也必须自动解锁，绝不锁死为空分类
+        let cleared = vault
+            .organize_note(
+                &created.meta.id,
+                OrganizeNoteInput {
+                    topics: Some(vec![]),
+                    lock_topics: Some(true),
+                    force_override_locked: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(cleared.meta.topics.is_empty());
+        assert!(
+            !cleared.meta.topics_locked,
+            "clearing topics must unlock note instead of permanently locking it as uncategorized"
+        );
+    }
+
+    #[test]
+    fn classification_audit_keeps_healthy_fixes_misplaced_removes_noise_secondary_and_supports_undo()
+    {
+        let dir = tempdir().unwrap();
+        let mut cfg = GlobalConfig::default();
+        cfg.vault_path = dir.path().to_path_buf();
+        cfg.embedding_preset = EmbeddingPreset::LexicalOnly;
+        cfg.auto_organize_enabled = false;
+
+        let vault = Vault::open_with_config(&cfg).unwrap();
+
+        // 1. 4 篇健康的「金融投资」老笔记（第 1 篇锁定）
+        let mut fin_ids = Vec::new();
+        for i in 0..4 {
+            let n = vault
+                .create_note(CreateNoteInput {
+                    title: Some(format!("股票估值与财报现金流分析 {}", i)),
+                    body: format!(
+                        "复盘财报净利润、股息率、资产负债表与股票估值模型，评估长期投资组合风险 {}",
+                        i
+                    ),
+                    topics: Some(vec!["金融投资".into()]),
+                    lock_topics: i == 0,
+                    ..Default::default()
+                })
+                .unwrap();
+            fin_ids.push(n.meta.id);
+        }
+
+        // 2. 4 篇健康的「美食烹饪」老笔记
+        let mut cook_ids = Vec::new();
+        for i in 0..4 {
+            let n = vault
+                .create_note(CreateNoteInput {
+                    title: Some(format!("红烧排骨火候与炖煮食谱 {}", i)),
+                    body: format!(
+                        "焯水去腥后冰糖炒糖色，加入生抽老抽八角桂皮小火慢炖四十分钟收汁，记录厨房调味食谱 {}",
+                        i
+                    ),
+                    topics: Some(vec!["美食烹饪".into()]),
+                    lock_topics: false,
+                    ..Default::default()
+                })
+                .unwrap();
+            cook_ids.push(n.meta.id);
+        }
+
+        // 3. 3 篇跨领域单标签客户流「远邦」（技术/合同/报价语义跨度极大，但正文均明确提及「远邦」）
+        let mut yb_ids = Vec::new();
+        for (title, body) in [
+            ("远邦接口联调记录", "今天与远邦研发团队排查 Webhook 签名超时问题"),
+            ("远邦年度框架合同条款", "法务审核远邦年度服务合同付款节点与违约金"),
+            ("远邦三期硬件采购报价", "整理远邦三期机柜与服务器硬件采购清单报价"),
+        ] {
+            let n = vault
+                .create_note(CreateNoteInput {
+                    title: Some(title.into()),
+                    body: body.into(),
+                    topics: Some(vec!["远邦".into()]),
+                    lock_topics: false,
+                    ..Default::default()
+                })
+                .unwrap();
+            yb_ids.push(n.meta.id);
+        }
+
+        // 4. 历史遗留双流老笔记：通过直接落盘模拟旧版本遗留的双流 ["金融投资", "美食烹饪"]，检验体检单流收敛与撤销
+        let noise_secondary = vault
+            .create_note(CreateNoteInput {
+                title: Some("财报股息率与估值复盘".into()),
+                body: "核对年度财报净利润、股息率与股票估值安全边际，更新资产负债表跟踪".into(),
+                topics: Some(vec!["金融投资".into()]),
+                lock_topics: false,
+                ..Default::default()
+            })
+            .unwrap();
+        {
+            use crate::frontmatter::{parse_note_file, serialize_note_file};
+            let p = vault.note_path(&noise_secondary.meta.id);
+            let raw = std::fs::read_to_string(&p).unwrap();
+            let (meta_opt, body) = parse_note_file(&raw).unwrap();
+            let mut m = meta_opt.unwrap();
+            m.topics = vec!["金融投资".into(), "美食烹饪".into()];
+            m.topic_sources.insert("美食烹饪".into(), TopicSource::Ai);
+            std::fs::write(&p, serialize_note_file(&m, &body).unwrap()).unwrap();
+            vault.reindex().unwrap();
+        }
+
+        // 5. 单流孤立错配老笔记：纯金融内容被误贴到「美食烹饪」
+        let misplaced_single = vault
+            .create_note(CreateNoteInput {
+                title: Some("长期投资组合资产负债表分析".into()),
+                body: "分析股票估值、财报净利润与股息率回报，调整长期投资组合仓位".into(),
+                topics: Some(vec!["美食烹饪".into()]),
+                lock_topics: false,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 6. 格式同义分裂笔记：「金融 投资」（带空格）
+        let format_dup = vault
+            .create_note(CreateNoteInput {
+                title: Some("季度估值与股息率备忘".into()),
+                body: "跟踪股票估值与财报净利润变化，评估长期投资组合".into(),
+                topics: Some(vec!["金融 投资".into()]),
+                lock_topics: false,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 7. 未分类老笔记：纯美食烹饪内容
+        let uncategorized = vault
+            .create_note(CreateNoteInput {
+                title: Some("红烧肉炒糖色炖煮心得".into()),
+                body: "焯水后冰糖炒糖色，加入生抽老抽八角桂皮小火慢炖收汁的厨房调味食谱".into(),
+                topics: Some(vec![]),
+                lock_topics: false,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 执行纯只读分类体检
+        let report = vault
+            .audit_classification_with_progress(&cfg, |_| {})
+            .unwrap();
+
+        // 校验纯只读：未应用前磁盘零变动
+        assert_eq!(
+            vault.get_note(&misplaced_single.meta.id).unwrap().meta.topics,
+            vec!["美食烹饪"]
+        );
+
+        let change_map: std::collections::HashMap<&str, &NoteClassificationChange> = report
+            .changes
+            .iter()
+            .map(|c| (c.note_id.as_str(), c))
+            .collect();
+
+        // 健康老流（金融投资、美食烹饪、跨领域客户流远邦）必须 100% 保持不动！
+        for id in fin_ids.iter().chain(cook_ids.iter()).chain(yb_ids.iter()) {
+            assert!(
+                !change_map.contains_key(id.as_str()),
+                "healthy old note {} should stay untouched, got {:?}",
+                id,
+                change_map.get(id.as_str())
+            );
+        }
+
+        // 多流错贴副标签应精准摘除「美食烹饪」，保留「金融投资」
+        let ch_noise = change_map
+            .get(noise_secondary.meta.id.as_str())
+            .expect("misplaced secondary tag should be detected");
+        assert_eq!(ch_noise.change_kind, AuditChangeKind::RemoveNoiseTag);
+        assert_eq!(ch_noise.new_topics, vec!["金融投资"]);
+
+        // 单流孤立错配应精准纠正为「金融投资」
+        let ch_mis = change_map
+            .get(misplaced_single.meta.id.as_str())
+            .expect("misplaced single-topic note should be detected");
+        assert_eq!(ch_mis.change_kind, AuditChangeKind::FixMisplaced);
+        assert_eq!(ch_mis.new_topics, vec!["金融投资"]);
+
+        // 格式同义流应检出合并建议
+        assert!(
+            report
+                .stream_merges
+                .iter()
+                .any(|m| m.from_topics.contains(&"金融 投资".to_string())
+                    && m.target_topic == "金融投资"),
+            "canonical duplicate stream should be proposed for merge"
+        );
+        let ch_dup = change_map
+            .get(format_dup.meta.id.as_str())
+            .expect("canonical duplicate note should be updated");
+        assert_eq!(ch_dup.new_topics, vec!["金融投资"]);
+
+        // 未分类烹饪笔记应精准归入「美食烹饪」
+        let ch_uncat = change_map
+            .get(uncategorized.meta.id.as_str())
+            .expect("uncategorized note should be assigned");
+        assert_eq!(ch_uncat.change_kind, AuditChangeKind::AssignUncategorized);
+        assert_eq!(ch_uncat.new_topics, vec!["美食烹饪"]);
+
+        // 应用账单
+        let apply_items: Vec<ApplyAuditNoteChange> = report
+            .changes
+            .iter()
+            .map(|c| ApplyAuditNoteChange {
+                note_id: c.note_id.clone(),
+                old_topics: c.old_topics.clone(),
+                new_topics: c.new_topics.clone(),
+            })
+            .collect();
+        let applied = vault
+            .apply_classification_audit(&report.audit_id, &apply_items, &report.stream_merges)
+            .unwrap();
+        assert_eq!(applied.updated_notes, 4);
+        assert!(applied.can_undo);
+        assert_eq!(
+            vault.get_note(&misplaced_single.meta.id).unwrap().meta.topics,
+            vec!["金融投资"]
+        );
+        assert_eq!(
+            vault.get_note(&noise_secondary.meta.id).unwrap().meta.topics,
+            vec!["金融投资"]
+        );
+        assert_eq!(
+            vault.get_note(&uncategorized.meta.id).unwrap().meta.topics,
+            vec!["美食烹饪"]
+        );
+
+        // 一键无损撤销：4 篇全部精准恢复原分类
+        let undone = vault.undo_classification_audit(&report.audit_id).unwrap();
+        assert_eq!(undone.restored_notes, 4);
+        assert_eq!(
+            vault.get_note(&misplaced_single.meta.id).unwrap().meta.topics,
+            vec!["美食烹饪"]
+        );
+        assert_eq!(
+            vault.get_note(&noise_secondary.meta.id).unwrap().meta.topics,
+            vec!["金融投资", "美食烹饪"]
+        );
+        assert!(vault.get_note(&uncategorized.meta.id).unwrap().meta.topics.is_empty());
+    }
+
+    #[test]
+    fn audit_protects_single_project_stream_and_recovers_cross_stream_entity() {
+        use crate::organize::extract_stream_core_entity;
+
+        assert_eq!(
+            extract_stream_core_entity("01 珂睿斯 AI 项目").as_deref(),
+            Some("珂睿斯")
+        );
+        assert_eq!(
+            extract_stream_core_entity("远邦CRM项目").as_deref(),
+            Some("远邦")
+        );
+        assert_eq!(extract_stream_core_entity("实施项目"), None);
+        assert_eq!(extract_stream_core_entity("销售流程"), None);
+        assert_eq!(extract_stream_core_entity("AI视频制作"), None);
+
+        let dir = tempdir().unwrap();
+        let vault = Vault::init(dir.path()).unwrap();
+
+        // 构造一个 6 篇的「销售流程」流，其中混入了 1 篇属于珂睿斯项目的复盘
+        let sales_bodies = [
+            ("240724 销售部需求调研", "销售线索转化 商机漏斗 客户分级 销售报价单审批流程"),
+            ("240718 LTC流程沟通", "销售流程 LTC 从线索到回款 报价合同评审 商机跟进"),
+            ("240722 销售1部调研", "大客户销售团队 拜访计划 商机预测 季度销售回款目标"),
+            ("240716 客户分类分级", "KA重点客户分级标准 销售区域划分 商机分配规则"),
+            ("240723 销售3部访谈", "线索分配 报价单折扣权限 销售提成与回款周期"),
+        ];
+        for (t, b) in sales_bodies {
+            vault
+                .create_note(CreateNoteInput {
+                    title: Some(t.into()),
+                    body: b.into(),
+                    topics: Some(vec!["销售流程".into()]),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let keruisi_retro = vault
+            .create_note(CreateNoteInput {
+                title: Some("珂睿斯AI客服项目复盘".into()),
+                body: "复盘滤芯制造客户珂睿斯的扣子AI客服知识库项目，存在知识库分块不可自定义问题。".into(),
+                topics: Some(vec!["销售流程".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 1 篇具体项目流「01 珂睿斯 AI 项目」（单流极简），正文没出现“珂睿斯”字样
+        let keruisi_questions = vault
+            .create_note(CreateNoteInput {
+                title: Some("问题列表".into()),
+                body: "1. 知识库上传时是否可以支持自定义分块设置\n2. 现有的知识库上传分块规则是什么？".into(),
+                topics: Some(vec!["01 珂睿斯 AI 项目".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let report = vault
+            .audit_classification_with_progress(&GlobalConfig::default(), |_| {})
+            .unwrap();
+        let change_map: std::collections::HashMap<&str, &NoteClassificationChange> = report
+            .changes
+            .iter()
+            .map(|c| (c.note_id.as_str(), c))
+            .collect();
+
+        // 1. 「问题列表」绝不能被删掉「01 珂睿斯 AI 项目」，更不能被塞进「销售流程」
+        if let Some(ch_q) = change_map.get(keruisi_questions.meta.id.as_str()) {
+            assert!(
+                ch_q.new_topics.iter().any(|t| t == "01 珂睿斯 AI 项目"),
+                "specific project stream must be preserved, got: {:?}",
+                ch_q.new_topics
+            );
+            assert!(
+                !ch_q.new_topics.iter().any(|t| t == "销售流程"),
+                "project questions must NEVER be swallowed into 销售流程, got: {:?}",
+                ch_q.new_topics
+            );
+        }
+
+        // 2. 混在「销售流程」里的「珂睿斯AI客服项目复盘」应被实体捞回，建议归拢到「01 珂睿斯 AI 项目」
+        let ch_retro = change_map
+            .get(keruisi_retro.meta.id.as_str())
+            .expect("keruisi retro note in 销售流程 should be flagged for project recovery");
+        assert!(
+            ch_retro.new_topics.iter().any(|t| t == "01 珂睿斯 AI 项目"),
+            "retro note mentioning 珂睿斯 should recover to 01 珂睿斯 AI 项目, got: {:?}",
+            ch_retro.new_topics
+        );
+    }
+
+    #[test]
+    fn topic_sources_keyword_rules_and_prefix_normalize_undo_end_to_end() {
+        use crate::organize::strip_leading_sort_prefix;
+
+        // 1. 旧编号规范化只剥离 1~2 位排序前缀，绝不误伤 4 位年份
+        assert_eq!(
+            strip_leading_sort_prefix("01 珂睿斯 AI 项目").as_deref(),
+            Some("珂睿斯AI项目")
+        );
+        assert_eq!(strip_leading_sort_prefix("2025年度计划"), None);
+
+        let dir = tempdir().unwrap();
+        let vault = Vault::init(dir.path()).unwrap();
+
+        let n1 = vault
+            .create_note(CreateNoteInput {
+                title: Some("问题列表".into()),
+                body: "1. 知识库分块规则\n2. 上传配置".into(),
+                topics: Some(vec!["实施项目".into()]),
+                lock_topics: false,
+                ..Default::default()
+            })
+            .unwrap();
+        let n1_proj = vault
+            .create_note(CreateNoteInput {
+                title: Some("珂睿斯知识库问题清单".into()),
+                body: "1. 知识库分块规则\n2. 上传配置".into(),
+                topics: Some(vec!["01 珂睿斯 AI 项目".into()]),
+                lock_topics: false,
+                ..Default::default()
+            })
+            .unwrap();
+        let n2 = vault
+            .create_note(CreateNoteInput {
+                title: Some("GlacierFresh 提示词".into()),
+                body: "You are GlacierFresh official support assistant.".into(),
+                topics: Some(vec!["销售流程".into()]),
+                lock_topics: false,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 2. 按流批量标记「实施项目」为手动来源 -> 侧边栏 has_manual_or_imported=true 且体检绝对保护不删
+        let marked = vault
+            .mark_stream_source("实施项目", TopicSource::Manual)
+            .unwrap();
+        assert_eq!(marked.updated_notes, 1);
+        let overview = vault.list_taxonomy().unwrap();
+        let impl_info = overview
+            .active_topics
+            .iter()
+            .find(|t| t.name == "实施项目")
+            .expect("实施项目 should exist");
+        assert!(impl_info.has_manual_or_imported);
+
+        // 3. 保存确定性关键词规则：包含 GlacierFresh 归入「01 珂睿斯 AI 项目」、排除「销售流程」
+        vault
+            .save_classification_rules(ClassificationRules {
+                stream_descriptions: std::collections::BTreeMap::from([(
+                    "销售流程".to_string(),
+                    "仅放销售商机与回款，不放客服提示词".to_string(),
+                )]),
+                keyword_rules: vec![
+                    TopicKeywordRule {
+                        id: "r1".into(),
+                        keyword: "GlacierFresh".into(),
+                        topic: "01 珂睿斯 AI 项目".into(),
+                        mode: KeywordRuleMode::Include,
+                    },
+                    TopicKeywordRule {
+                        id: "r2".into(),
+                        keyword: "GlacierFresh".into(),
+                        topic: "销售流程".into(),
+                        mode: KeywordRuleMode::Exclude,
+                    },
+                ],
+            })
+            .unwrap();
+
+        let report = vault
+            .audit_classification_with_progress(&GlobalConfig::default(), |_| {})
+            .unwrap();
+
+        // 4. 旧编号规范化提案默认不勾选
+        let norm_merge = report
+            .stream_merges
+            .iter()
+            .find(|m| m.proposal_kind == "normalize_prefix" && m.target_topic == "珂睿斯AI项目")
+            .expect("should propose prefix normalization for 01 珂睿斯 AI 项目");
+        assert!(!norm_merge.default_selected);
+
+        // 5. 「问题列表」的手动标记流「实施项目」必须被绝对保留
+        if let Some(ch1) = report.changes.iter().find(|c| c.note_id == n1.meta.id) {
+            assert!(ch1.new_topics.contains(&"实施项目".to_string()));
+        }
+
+        // 6. 「GlacierFresh 提示词」命中确定性规则：移出销售流程、归入「01 珂睿斯 AI 项目」
+        let ch2 = report
+            .changes
+            .iter()
+            .find(|c| c.note_id == n2.meta.id)
+            .expect("GlacierFresh note should be fixed by keyword rules");
+        assert!(ch2.new_topics.contains(&"01 珂睿斯 AI 项目".to_string()));
+        assert!(!ch2.new_topics.contains(&"销售流程".to_string()));
+
+        // 7. 若用户主动勾选改名提案并应用 -> 笔记、规则全部迁移；一键撤销后全部无损还原
+        let apply_items = vec![ApplyAuditNoteChange {
+            note_id: ch2.note_id.clone(),
+            old_topics: ch2.old_topics.clone(),
+            new_topics: ch2.new_topics.clone(),
+        }];
+        let applied = vault
+            .apply_classification_audit_with_pins(
+                &report.audit_id,
+                &apply_items,
+                std::slice::from_ref(norm_merge),
+                Some(&vec!["01 珂睿斯 AI 项目".to_string()]),
+            )
+            .unwrap();
+        assert!(applied.can_undo);
+        assert_eq!(applied.merged_streams, 1);
+        assert_eq!(
+            vault.get_note(&n1_proj.meta.id).unwrap().meta.topics,
+            vec!["珂睿斯AI项目"]
+        );
+        assert_eq!(
+            vault.get_classification_rules().unwrap().keyword_rules[0].topic,
+            "珂睿斯AI项目"
+        );
+
+        let (undone, restored_pins) = vault
+            .undo_classification_audit_with_pins(&report.audit_id)
+            .unwrap();
+        assert_eq!(undone.restored_notes, 2);
+        assert_eq!(
+            restored_pins,
+            Some(vec!["01 珂睿斯 AI 项目".to_string()])
+        );
+        assert_eq!(
+            vault.get_note(&n1_proj.meta.id).unwrap().meta.topics,
+            vec!["01 珂睿斯 AI 项目"]
+        );
+        assert_eq!(
+            vault.get_classification_rules().unwrap().keyword_rules[0].topic,
+            "01 珂睿斯 AI 项目"
+        );
+    }
+
+    #[test]
+    fn wave2_audit_audio_never_quick_note_rejected_meeting_and_source_invariants() {
+        let dir = tempdir().unwrap();
+        let vault = Vault::init(dir.path()).unwrap();
+
+        // 1. 短正文含录音笔记：体检绝不能将其归入「随手记」
+        let audio_note = vault
+            .create_note(CreateNoteInput {
+                title: Some("周会".into()),
+                body: "周会".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        vault
+            .attach_recording(
+                &audio_note.meta.id,
+                RecordingMeta {
+                    id: "rec-1".into(),
+                    created_at: chrono::Local::now(),
+                    duration_secs: 60,
+                    audio_rel_path: format!(".mote/recordings/{}/rec-1.m4a", audio_note.meta.id),
+                    transcript_rel_path: format!(
+                        ".mote/recordings/{}/rec-1.transcript.md",
+                        audio_note.meta.id
+                    ),
+                    dual_track: false,
+                    template_id: None,
+                },
+            )
+            .unwrap();
+
+        // 用户手动移除「会议纪要」-> 记入笔记级负样本，之后 ai_organize 与 attach_recording 均绝不可加回
+        let cleared = vault
+            .organize_note(
+                &audio_note.meta.id,
+                OrganizeNoteInput {
+                    topics: Some(vec![]),
+                    lock_topics: Some(false),
+                    force_override_locked: true,
+                    source: Some(TopicSource::Manual),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(cleared.meta.topics.is_empty());
+
+        let cfg = GlobalConfig::default();
+        let after_ai = vault.ai_organize_note(&audio_note.meta.id, &cfg).unwrap();
+        assert!(
+            !after_ai.meta.topics.contains(&"随手记".to_string()),
+            "audio note must NEVER be assigned to 随手记"
+        );
+        assert!(
+            !after_ai.meta.topics.contains(&"会议纪要".to_string()),
+            "rejected 会议纪要 must NEVER be re-added by ensure_meeting_topic_clue"
+        );
+
+        let audit_report = vault.audit_classification_with_progress(&cfg, |_| {}).unwrap();
+        if let Some(ch) = audit_report
+            .changes
+            .iter()
+            .find(|c| c.note_id == audio_note.meta.id)
+        {
+            assert!(
+                !ch.new_topics.contains(&"随手记".to_string()),
+                "audit must NEVER suggest 随手记 for audio note, got {:?}",
+                ch.new_topics
+            );
+        }
+
+        // 2. MCP / AI 来源调用 organize_note 绝不误标 Manual
+        let mcp_note = vault
+            .create_note(CreateNoteInput {
+                body: "测试 MCP 写入 AI 来源标签".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mcp_org = vault
+            .organize_note(
+                &mcp_note.meta.id,
+                OrganizeNoteInput {
+                    topics: Some(vec!["工程".into()]),
+                    source: Some(TopicSource::Ai),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(mcp_org.meta.topic_sources.get("工程"), Some(&TopicSource::Ai));
+        assert!(!mcp_org.meta.topics_locked);
+
+        // 3. mark_stream_source 降级为 Ai 必须同步解除 topics_locked
+        let locked_note = vault
+            .create_note(CreateNoteInput {
+                body: "手动锁定后降级为 AI 的笔记".into(),
+                topics: Some(vec!["待降级流".into()]),
+                lock_topics: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(locked_note.meta.topics_locked);
+        vault
+            .mark_stream_source("待降级流", TopicSource::Ai)
+            .unwrap();
+        let after_demote = vault.get_note(&locked_note.meta.id).unwrap();
+        assert_eq!(
+            after_demote.meta.topic_sources.get("待降级流"),
+            Some(&TopicSource::Ai)
+        );
+        assert!(!after_demote.meta.topics_locked);
+
+        // 4. 历史多流健康旧笔记：体检必须提出单流收敛建议（不再直接 Keep）
+        let legacy_multi = vault
+            .create_note(CreateNoteInput {
+                title: Some("工程和架构融合笔记".into()),
+                body: "工程实践与系统架构双流遗留测试内容".into(),
+                topics: Some(vec!["工程".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+        {
+            use crate::frontmatter::{parse_note_file, serialize_note_file};
+            let p = vault.note_path(&legacy_multi.meta.id);
+            let raw = std::fs::read_to_string(&p).unwrap();
+            let (meta_opt, body) = parse_note_file(&raw).unwrap();
+            let mut m = meta_opt.unwrap();
+            m.topics = vec!["工程".into(), "系统架构".into()];
+            m.topic_sources.insert("工程".into(), TopicSource::Ai);
+            m.topic_sources.insert("系统架构".into(), TopicSource::Ai);
+            std::fs::write(&p, serialize_note_file(&m, &body).unwrap()).unwrap();
+            vault.reindex().unwrap();
+        }
+        // 确保两流都成为健康流
+        for i in 0..2 {
+            vault
+                .create_note(CreateNoteInput {
+                    body: format!("工程系统架构健康流样本 {}", i),
+                    topics: Some(vec!["系统架构".into()]),
+                    ..Default::default()
+                })
+                .unwrap();
+            vault
+                .create_note(CreateNoteInput {
+                    body: format!("工程规范健康流样本 {}", i),
+                    topics: Some(vec!["工程".into()]),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let multi_report = vault.audit_classification_with_progress(&cfg, |_| {}).unwrap();
+        let ch_multi = multi_report
+            .changes
+            .iter()
+            .find(|c| c.note_id == legacy_multi.meta.id)
+            .expect("legacy multi-stream healthy note must be proposed for single-stream convergence");
+        assert_eq!(ch_multi.new_topics.len(), 1);
     }
 }

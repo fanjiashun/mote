@@ -12,8 +12,9 @@ use chrono::{Duration, Local};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use mote_core::{
     config_file_path, format_transcript_markdown, models_cache_dir, resolve_vault_path, AsrPreset,
-    CreateNoteInput, GlobalConfig, ListNotesFilter, LocalAsrManager, LocalLexicalEmbedder,
-    LocalModelManager, OrganizeNoteInput, ReclusterMapping, SearchMode, SearchQuery, Vault,
+    CreateNoteInput, DirTopicMode, GlobalConfig, ImportOptions, ListNotesFilter, LocalAsrManager,
+    LocalLexicalEmbedder, LocalModelManager, OrganizeNoteInput, ReclusterMapping, SearchMode,
+    SearchQuery, TopicSource, Vault,
 };
 
 #[derive(Parser)]
@@ -54,9 +55,9 @@ enum Commands {
         /// 可选标题（省略则自动提取）
         #[arg(long)]
         title: Option<String>,
-        /// 可选主题，逗号分隔
-        #[arg(long, value_delimiter = ',')]
-        topics: Option<Vec<String>>,
+        /// 可选主瀑布流（单流极简，兼容旧 --topics 参数仅取首项）
+        #[arg(long, alias = "topics", value_delimiter = ',')]
+        topic: Option<Vec<String>>,
         /// 可选标签，逗号分隔
         #[arg(long, value_delimiter = ',')]
         tags: Option<Vec<String>>,
@@ -124,8 +125,9 @@ enum Commands {
         id: String,
         #[arg(long)]
         title: Option<String>,
-        #[arg(long, value_delimiter = ',')]
-        topics: Option<Vec<String>>,
+        /// 可选主瀑布流（单流极简，兼容旧 --topics 参数仅取首项）
+        #[arg(long, alias = "topics", value_delimiter = ',')]
+        topic: Option<Vec<String>>,
         #[arg(long, value_delimiter = ',')]
         tags: Option<Vec<String>>,
         #[arg(long)]
@@ -166,9 +168,9 @@ enum Commands {
     /// 查看活跃主题、历史归档主题与高频标签总览
     Taxonomy,
 
-    /// 一键无损重洗主题（不传 --merge 时自动离线聚类）
+    /// 显式合并/重命名瀑布流（如 --merge "产品想法,灵感=产品设计"；旧版全量自动重洗已下线，请使用分类体检）
     Recluster {
-        /// 显式合并规则，如 --merge "产品想法,灵感=产品设计"（可重复传）
+        /// 显式合并规则，如 --merge "产品想法,灵感=产品设计"（可重复传，必填）
         #[arg(long)]
         merge: Vec<String>,
     },
@@ -198,8 +200,25 @@ enum Commands {
         dry_run: bool,
     },
 
-    /// 批量导入旧 Markdown 目录
-    Import { dir: PathBuf },
+    /// 批量导入旧 Markdown / Obsidian 目录（默认保留源文件时间并自动搬运改写 ![[...]] 附件）
+    Import {
+        dir: PathBuf,
+        /// 将目录映射为单流极简主瀑布流（取最具体的非泛词子目录作唯一主瀑布流，上层目录降级为 tags）
+        #[arg(long)]
+        dirs_as_topics: bool,
+        /// 不保留源文件真实创建时间/修改时间（改用导入当前时间）
+        #[arg(long)]
+        no_preserve_timestamps: bool,
+        /// 关闭 Obsidian ![[...]] 及本地相对图片附件自动搬运改写
+        #[arg(long)]
+        no_obsidian_assets: bool,
+        /// 排除指定子目录名或相对路径（可重复传入）
+        #[arg(long = "exclude")]
+        exclude_dirs: Vec<String>,
+        /// 仅预演检查，不写入任何笔记、附件或索引
+        #[arg(long)]
+        dry_run: bool,
+    },
 
     /// 原生 MCP Server 管理
     Mcp(McpArgs),
@@ -682,7 +701,7 @@ fn main() -> Result<()> {
             text,
             file,
             title,
-            topics,
+            topic,
             tags,
         } => {
             let vault = open_configured_vault(&vault_path)?;
@@ -690,10 +709,11 @@ fn main() -> Result<()> {
             if body.trim().is_empty() {
                 bail!("笔记内容不能为空（可通过参数、--file 或管道输入传入）");
             }
+            let single_topics = topic.map(|v| v.into_iter().take(1).collect());
             let note = vault.create_note(CreateNoteInput {
                 body,
                 title,
-                topics,
+                topics: single_topics,
                 tags,
                 summary: None,
                 lock_topics: false,
@@ -731,17 +751,20 @@ fn main() -> Result<()> {
             let hits = vault.search_notes(&SearchQuery {
                 query,
                 topic,
+                topics: Vec::new(),
                 tag,
                 uncategorized_only: false,
                 has_image: has_image.then_some(true),
                 has_code: has_code.then_some(true),
                 has_todo: has_todo.then_some(true),
                 has_link: has_link.then_some(true),
+                note_kind: None,
                 since,
                 until: None,
                 limit: Some(limit),
                 offset: None,
                 mode: mode.into(),
+                soft_topics: false,
             })?;
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&hits)?);
@@ -774,7 +797,9 @@ fn main() -> Result<()> {
             let vault = open_lightweight_vault(&vault_path)?;
             let notes = vault.list_notes(&ListNotesFilter {
                 topic,
+                topics: Vec::new(),
                 tag,
+                note_kind: None,
                 uncategorized_only: uncategorized,
                 limit: Some(limit),
                 offset: None,
@@ -845,7 +870,7 @@ fn main() -> Result<()> {
         Commands::Organize {
             id,
             title,
-            topics,
+            topic,
             tags,
             summary,
             lock,
@@ -860,15 +885,17 @@ fn main() -> Result<()> {
             } else {
                 None
             };
+            let single_topics = topic.map(|v| v.into_iter().take(1).collect());
             let note = vault.organize_note(
                 &id,
                 OrganizeNoteInput {
                     title,
-                    topics,
+                    topics: single_topics,
                     tags,
                     summary,
                     lock_topics,
                     force_override_locked: force,
+                    source: Some(TopicSource::Manual),
                 },
             )?;
             if json_mode {
@@ -968,26 +995,37 @@ fn main() -> Result<()> {
             }
         }
         Commands::Recluster { merge } => {
+            if merge.is_empty() {
+                bail!("旧版全量自动重洗已下线，请传入显式合并规则（如 --merge \"旧流1,旧流2=目标流\"）或在桌面端使用「智能分类体检」");
+            }
             let mut mappings = Vec::new();
             for spec in merge {
                 mappings.push(parse_merge_spec(&spec)?);
             }
-            let vault = if mappings.is_empty() {
-                open_configured_vault(&vault_path)?
-            } else {
-                open_lightweight_vault(&vault_path)?
-            };
-            let cfg = GlobalConfig::load().unwrap_or_default();
-            let report = vault.recluster_topics_with_config(&mappings, Some(&cfg), |_| {})?;
+            let vault = open_lightweight_vault(&vault_path)?;
+            let mut updated_notes = 0usize;
+            let mut merged_aliases = 0usize;
+            for m in &mappings {
+                for src in &m.from {
+                    let count = vault.rename_stream(src, &m.to)?;
+                    updated_notes += count;
+                    if src.trim() != m.to.trim() {
+                        merged_aliases += 1;
+                    }
+                }
+            }
             if json_mode {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "updated_notes": updated_notes,
+                        "merged_aliases": merged_aliases,
+                    }))?
+                );
             } else {
                 println!(
-                    "无损重洗完成：扫描 {} 篇，更新 {} 篇，跳过已锁定 {} 篇，沉淀别名 {} 条",
-                    report.scanned_notes,
-                    report.updated_notes,
-                    report.skipped_locked_notes,
-                    report.merged_aliases
+                    "流合并完成：更新 {} 篇笔记，沉淀别名 {} 条",
+                    updated_notes, merged_aliases
                 );
             }
         }
@@ -1071,16 +1109,59 @@ fn main() -> Result<()> {
                 );
             }
         }
-        Commands::Import { dir } => {
-            let vault = open_configured_vault(&vault_path)?;
-            let report = vault.import_markdown_dir(&dir)?;
+        Commands::Import {
+            dir,
+            dirs_as_topics,
+            no_preserve_timestamps,
+            no_obsidian_assets,
+            exclude_dirs,
+            dry_run,
+        } => {
+            let options = ImportOptions {
+                preserve_timestamps: !no_preserve_timestamps,
+                resolve_obsidian_embeds: !no_obsidian_assets,
+                dir_topic_mode: if dirs_as_topics {
+                    DirTopicMode::AllLevels
+                } else {
+                    DirTopicMode::None
+                },
+                skip_hidden: true,
+                exclude_dirs,
+                dry_run,
+            };
+            let vault = if dry_run {
+                open_lightweight_vault(&vault_path)?
+            } else {
+                open_configured_vault(&vault_path)?
+            };
+            let report = vault.import_markdown_dir_with_options(&dir, &options)?;
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
+                let prefix = if dry_run { "[演练] " } else { "" };
                 println!(
-                    "导入完成：成功 {} 篇，跳过 {} 篇",
-                    report.imported, report.skipped
+                    "{}导入{}：成功 {} 篇，跳过 {} 篇，搬运附件 {} 个",
+                    prefix,
+                    if dry_run { "预览" } else { "完成" },
+                    report.imported,
+                    report.skipped,
+                    report.copied_assets
                 );
+                if !report.topics_summary.is_empty() {
+                    println!("扁平瀑布流（topics）分布：");
+                    let mut pairs: Vec<(&String, &usize)> =
+                        report.topics_summary.iter().collect();
+                    pairs.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+                    for (topic, count) in pairs {
+                        println!("  - {} ({} 篇)", topic, count);
+                    }
+                }
+                if !report.missing_assets.is_empty() {
+                    println!("未找到的本地附件引用 ({} 处)：", report.missing_assets.len());
+                    for item in &report.missing_assets {
+                        println!("  - {}", item);
+                    }
+                }
             }
         }
         Commands::Skill(_) => unreachable!(),

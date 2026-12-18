@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Search,
   X,
@@ -6,10 +6,12 @@ import {
   Image as ImageIcon,
   Code2,
   Inbox,
+  Mic,
 } from "lucide-react";
 import { isLensActive, useMoteStore } from "@/store/useMoteStore";
 import { useI18n } from "@/i18n";
 import { isImeComposing } from "@/lib/ime";
+import { getViewTopics } from "@/types/mote";
 
 export function StreamLensBar() {
   const { t } = useI18n();
@@ -26,6 +28,7 @@ export function StreamLensBar() {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const composingRef = useRef(false);
 
+  const currentTopic = useMemo(() => getViewTopics(view)[0] ?? null, [view]);
   const active = isLensActive(lens);
   const visible = lensOpen || active;
 
@@ -45,7 +48,7 @@ export function StreamLensBar() {
     };
   }, []);
 
-  if (!visible) return null;
+  if (!visible || view.kind === "explorer") return null;
 
   const scheduleLensQuery = (val: string) => {
     if (timerRef.current) clearTimeout(timerRef.current);
@@ -64,6 +67,7 @@ export function StreamLensBar() {
 
   return (
     <div className="sticky top-0 z-10 border-b border-[var(--mote-border)] bg-[var(--mote-paper)]">
+      {/* 关键词与形态筛选栏 */}
       <div className="mx-auto flex w-full max-w-[760px] flex-wrap items-center gap-2 px-6 py-2">
         <div className="relative flex min-w-[160px] flex-1 items-center">
           <Search
@@ -93,8 +97,8 @@ export function StreamLensBar() {
               }
             }}
             placeholder={
-              view.kind === "topic"
-                ? t("lens.placeholderTopic", { topic: view.topic })
+              currentTopic
+                ? t("lens.placeholderTopic", { topic: currentTopic })
                 : view.kind === "trash"
                   ? t("lens.placeholderTrash")
                   : t("lens.placeholderAll")
@@ -113,7 +117,17 @@ export function StreamLensBar() {
         </div>
 
         {!isTrash && (
-          <div className="flex items-center gap-1">
+          <div className="flex flex-wrap items-center gap-1">
+            <LensChip
+              active={lens.noteKind === "meeting"}
+              onClick={() =>
+                void setLens({
+                  noteKind: lens.noteKind === "meeting" ? null : "meeting",
+                })
+              }
+              icon={<Mic className="h-3 w-3" />}
+              label={t("filter.meeting")}
+            />
             <LensChip
               active={lens.hasTodo}
               onClick={() => void setLens({ hasTodo: !lens.hasTodo })}

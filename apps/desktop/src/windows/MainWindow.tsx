@@ -14,7 +14,6 @@ import {
   ArrowUp,
   ChevronsUp,
   GitMerge,
-  RefreshCw,
   RotateCcw,
   Trash2,
   X,
@@ -37,7 +36,7 @@ import {
 import { subscribeEvent } from "@/lib/moteApi";
 import { isImeComposing } from "@/lib/ime";
 import { formatDayHeaderLabel, getDayKeyBoundaries, useI18n } from "@/i18n";
-import type { VaultChangedEvent } from "@/types/mote";
+import { getViewTopics, type VaultChangedEvent } from "@/types/mote";
 
 // 重型弹层与全屏 CodeMirror 编辑器按需懒加载，首屏剥离 500KB+ 非关键 JS；
 // 首屏渲染稳定后在空闲期静默预热 FocusEditorModal（含 500KB CodeMirror chunk），消除首次放大卡顿
@@ -51,9 +50,19 @@ const QuickSearchModal = lazy(() =>
     default: m.QuickSearchModal,
   })),
 );
+const ClassificationAuditModal = lazy(() =>
+  import("@/components/overlays/ClassificationAuditModal").then((m) => ({
+    default: m.ClassificationAuditModal,
+  })),
+);
 const SettingsView = lazy(() =>
   import("@/components/settings/SettingsView").then((m) => ({
     default: m.SettingsView,
+  })),
+);
+const StreamExplorerView = lazy(() =>
+  import("@/components/explorer/StreamExplorerView").then((m) => ({
+    default: m.StreamExplorerView,
   })),
 );
 
@@ -120,6 +129,8 @@ export function MainWindow() {
   const sidebarOpen = useMoteStore((s) => s.sidebarOpen);
   const settingsOpen = useMoteStore((s) => s.settingsOpen);
   const quickSearchOpen = useMoteStore((s) => s.quickSearchOpen);
+  const auditModalOpen = useMoteStore((s) => s.auditModalOpen);
+  const lastAppliedAuditUndo = useMoteStore((s) => s.lastAppliedAuditUndo);
   const focusModalOpen = useMoteStore((s) =>
     Boolean(s.focusModalNote || s.focusModalDraft),
   );
@@ -132,15 +143,32 @@ export function MainWindow() {
   const mergeSourceId = useMoteStore((s) => s.mergeSourceId);
   const trashSelectMode = useMoteStore((s) => s.trashSelectMode);
   const selectedTrashCount = useMoteStore((s) => s.selectedTrashCount);
-  const reclustering = useMoteStore((s) => s.reclustering);
-  const reclusterProgress = useMoteStore((s) => s.reclusterProgress);
   const undoToast = useMoteStore((s) => s.undoToast);
   const noticeToast = useMoteStore((s) => s.noticeToast);
+  const explorerData = useMoteStore((s) => s.explorerData);
+  const explorerLoading = useMoteStore((s) => s.explorerLoading);
+  const explorerQuery = useMoteStore((s) => s.explorerQuery);
+  const explorerSelectedTopics = useMoteStore((s) => s.explorerSelectedTopics);
+  const explorerIncludeArchived = useMoteStore((s) => s.explorerIncludeArchived);
+  const explorerSince = useMoteStore((s) => s.explorerSince);
+  const explorerUntil = useMoteStore((s) => s.explorerUntil);
 
   const bootstrap = useMoteStore((s) => s.bootstrap);
   const refreshAll = useMoteStore((s) => s.refreshAll);
   const patchStreamCardsByIds = useMoteStore((s) => s.patchStreamCardsByIds);
   const selectNote = useMoteStore((s) => s.selectNote);
+  const openFocusModal = useMoteStore((s) => s.openFocusModal);
+  const toggleExplorerTopic = useMoteStore((s) => s.toggleExplorerTopic);
+  const selectExplorerTopics = useMoteStore((s) => s.selectExplorerTopics);
+  const setExplorerQuery = useMoteStore((s) => s.setExplorerQuery);
+  const setExplorerTimeRange = useMoteStore((s) => s.setExplorerTimeRange);
+  const toggleExplorerIncludeArchived = useMoteStore(
+    (s) => s.toggleExplorerIncludeArchived,
+  );
+  const enterStreamFromExplorer = useMoteStore((s) => s.enterStreamFromExplorer);
+  const updateExplorerNoteTopics = useMoteStore((s) => s.updateExplorerNoteTopics);
+  const renameStream = useMoteStore((s) => s.renameStream);
+  const togglePinStream = useMoteStore((s) => s.togglePinStream);
   const loadMoreStream = useMoteStore((s) => s.loadMoreStream);
   const loadNewerStream = useMoteStore((s) => s.loadNewerStream);
   const resetToLatestStream = useMoteStore((s) => s.resetToLatestStream);
@@ -151,6 +179,10 @@ export function MainWindow() {
   const openSettings = useMoteStore((s) => s.openSettings);
   const closeSettings = useMoteStore((s) => s.closeSettings);
   const undoLastTrash = useMoteStore((s) => s.undoLastTrash);
+  const undoLastClassificationAudit = useMoteStore(
+    (s) => s.undoLastClassificationAudit,
+  );
+  const dismissAuditUndoToast = useMoteStore((s) => s.dismissAuditUndoToast);
   const clearLens = useMoteStore((s) => s.clearLens);
   const toggleSidebar = useMoteStore((s) => s.toggleSidebar);
   const exitTrashSelectMode = useMoteStore((s) => s.exitTrashSelectMode);
@@ -318,6 +350,7 @@ export function MainWindow() {
             Boolean(target.closest(".cm-editor")));
         if (
           !isEditing &&
+          state.view.kind !== "explorer" &&
           !state.focusModalNoteId &&
           !state.focusModalDraft &&
           !state.quickSearchOpen &&
@@ -460,21 +493,24 @@ export function MainWindow() {
     return { streamRows: rows, noteIdToRowIndex: indexByNoteId };
   }, [streamOrderIds, locale]);
 
+  const isExplorer = view.kind === "explorer";
+  const currentTopic = useMemo(() => getViewTopics(view)[0] ?? null, [view]);
+
   // 测量虚拟列表容器相对滚动容器顶部的偏移量
   const recomputeScrollMargin = useCallback(() => {
     const scroller = scrollContainerRef.current;
     const listEl = listContainerRef.current;
-    if (!scroller || !listEl || settingsOpen) return;
+    if (!scroller || !listEl || settingsOpen || isExplorer) return;
     const scrollerRect = scroller.getBoundingClientRect();
     const listRect = listEl.getBoundingClientRect();
     if (scrollerRect.height === 0 && listRect.height === 0) return;
     const next = Math.max(0, Math.round(listRect.top - scrollerRect.top + scroller.scrollTop));
     setScrollMargin((prev) => (prev === next ? prev : next));
-  }, [settingsOpen]);
+  }, [settingsOpen, isExplorer]);
 
   // 移除 streamRows.length 依赖，仅在顶部容器结构可能变化时绑定一次 ResizeObserver
   useLayoutEffect(() => {
-    if (!initialized || settingsOpen) return;
+    if (!initialized || settingsOpen || isExplorer) return;
     recomputeScrollMargin();
     const headerWrap = topHeaderWrapRef.current;
     if (!headerWrap || typeof ResizeObserver === "undefined") return;
@@ -483,7 +519,7 @@ export function MainWindow() {
     });
     ro.observe(headerWrap);
     return () => ro.disconnect();
-  }, [initialized, settingsOpen, hasNewer, recomputeScrollMargin]);
+  }, [initialized, settingsOpen, isExplorer, hasNewer, recomputeScrollMargin]);
 
   const estimateSize = useCallback(
     (index: number) => {
@@ -534,7 +570,7 @@ export function MainWindow() {
     getItemKey,
     overscan: 6,
     scrollMargin,
-    enabled: initialized && !settingsOpen,
+    enabled: initialized && !settingsOpen && !isExplorer,
     measureElement,
   });
 
@@ -544,7 +580,7 @@ export function MainWindow() {
 
   // 底部触底自动加载下一页
   useEffect(() => {
-    if (settingsOpen || loading || loadingMore || !hasMore) return;
+    if (settingsOpen || isExplorer || loading || loadingMore || !hasMore) return;
     if (streamRows.length === 0 || lastVirtualIndex < 0) return;
     if (lastVirtualIndex >= streamRows.length - 4) {
       void loadMoreStream();
@@ -556,6 +592,7 @@ export function MainWindow() {
     loadingMore,
     loading,
     settingsOpen,
+    isExplorer,
     loadMoreStream,
   ]);
 
@@ -615,135 +652,177 @@ export function MainWindow() {
         >
           <TitleBar sidebarVisible={sidebarVisible} canToggleSidebar={!isNarrow} />
 
-          <div
-            ref={scrollContainerRef}
-            id="mote-stream-scroll"
-            className="mote-scroll relative min-h-0 flex-1 overflow-y-auto"
-          >
-            <div ref={topHeaderWrapRef}>
-              <StreamLensBar />
-
-              <div className="mx-auto w-full max-w-[760px] px-6">
-                <StreamComposer />
-
-                {hasNewer && (
-                  <div className="mt-4 flex items-center justify-between gap-3 rounded-xl border border-[var(--mote-border)] bg-[var(--mote-surface)] px-3.5 py-2 text-[12px] text-[var(--mote-text-secondary)] shadow-[var(--mote-shadow-subtle)]">
-                    <span className="truncate text-[var(--mote-text-muted)]">
-                      {t("main.historyWindowHint")}
-                    </span>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <button
-                        type="button"
-                        disabled={loadingNewer}
-                        onClick={() => void loadNewerStream()}
-                        className="inline-flex items-center gap-1 rounded-lg bg-[var(--mote-hover)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--mote-text)] transition-colors hover:bg-[var(--mote-active)] disabled:opacity-50"
-                      >
-                        <ArrowUp className="h-3 w-3" />
-                        <span>
-                          {loadingNewer ? t("main.loadingNewer") : t("main.loadNewer")}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void resetToLatestStream()}
-                        className="inline-flex items-center gap-1 rounded-lg bg-[var(--mote-accent-soft)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--mote-accent)] transition-opacity hover:opacity-85"
-                      >
-                        <ChevronsUp className="h-3 w-3" />
-                        <span>{t("main.backToLatest")}</span>
-                      </button>
-                    </div>
+          {isExplorer ? (
+            <ErrorBoundary>
+              <Suspense
+                fallback={
+                  <div className="flex flex-1 items-center justify-center bg-[var(--mote-paper)] text-[12.5px] text-[var(--mote-text-muted)]">
+                    {t("main.loadingCards")}
                   </div>
-                )}
-              </div>
-            </div>
+                }
+              >
+                <div className="min-h-0 flex-1 overflow-hidden">
+                  <StreamExplorerView
+                    data={explorerData}
+                    loading={explorerLoading}
+                    selectedTopics={explorerSelectedTopics}
+                    query={explorerQuery}
+                    includeArchived={explorerIncludeArchived}
+                    since={explorerSince}
+                    until={explorerUntil}
+                    onToggleTopic={toggleExplorerTopic}
+                    onSelectTopics={selectExplorerTopics}
+                    onQueryChange={setExplorerQuery}
+                    onTimeRangeChange={setExplorerTimeRange}
+                    onToggleIncludeArchived={toggleExplorerIncludeArchived}
+                    onEnterStream={(topics: string[], q: string) => {
+                      void enterStreamFromExplorer(topics, q);
+                    }}
+                    onOpenNote={(noteId: string) => {
+                      void openFocusModal(noteId);
+                    }}
+                    onUpdateNoteTopics={updateExplorerNoteTopics}
+                    onMergeTopics={renameStream}
+                    onTogglePin={(topic: string) => {
+                      void togglePinStream(topic);
+                    }}
+                  />
+                </div>
+              </Suspense>
+            </ErrorBoundary>
+          ) : (
+            <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+              <div
+                ref={scrollContainerRef}
+                id="mote-stream-scroll"
+                className="mote-scroll relative min-h-0 flex-1 overflow-y-auto"
+              >
+                <div ref={topHeaderWrapRef}>
+                  <StreamLensBar />
 
-            <main className="mx-auto w-full max-w-[760px] px-6 pb-28">
-              {loading && streamOrderIds.length === 0 ? (
-                <div className="py-16 text-center text-[13px] text-[var(--mote-text-muted)]">
-                  {t("main.loadingCards")}
-                </div>
-              ) : streamRows.length === 0 ? (
-                <div className="py-20 text-center">
-                  <p className="text-[14px] text-[var(--mote-text-secondary)]">
-                    {lensOn
-                      ? t("main.emptyLens")
-                      : isTrash
-                        ? t("main.emptyTrash")
-                        : view.kind === "topic"
-                          ? t("main.emptyTopic", { topic: view.topic })
-                          : t("main.emptyAll")}
-                  </p>
-                  {lensOn && (
-                    <button
-                      type="button"
-                      onClick={() => void clearLens()}
-                      className="mt-3 rounded-lg bg-[var(--mote-accent-soft)] px-3 py-1 text-[12px] text-[var(--mote-accent)]"
-                    >
-                      {t("main.clearFilter")}
-                    </button>
-                  )}
-                </div>
-              ) : (
-                <div
-                  ref={listContainerRef}
-                  className="relative mt-5 w-full"
-                  style={{ height: `${virtualizer.getTotalSize()}px` }}
-                >
-                  {virtualItems.map((virtualRow) => {
-                    const row = streamRows[virtualRow.index];
-                    if (!row) return null;
-                    const isCardEditing =
-                      row.kind === "card" && editingCardId === row.noteId;
-                    return (
-                      <div
-                        key={virtualRow.key}
-                        data-index={virtualRow.index}
-                        ref={virtualizer.measureElement}
-                        className={`absolute left-0 top-0 w-full ${
-                          row.kind === "card"
-                            ? isCardEditing
-                              ? "z-20 pb-2.5"
-                              : "z-0 pb-2.5 hover:z-20 focus-within:z-20"
-                            : row.isFirst
-                              ? "pt-0 pb-2.5"
-                              : "pt-5 pb-2.5"
-                        }`}
-                        style={{
-                          transform: `translateY(${virtualRow.start - virtualizer.options.scrollMargin}px)`,
-                        }}
-                      >
-                        {row.kind === "day-header" ? (
-                          <div
-                            id={`stream-day-${row.dayKey}`}
-                            className="flex items-center gap-3 px-1 select-none"
+                  <div className="mx-auto w-full max-w-[760px] px-6">
+                    <StreamComposer />
+
+                    {hasNewer && (
+                      <div className="mt-4 flex items-center justify-between gap-3 rounded-xl border border-[var(--mote-border)] bg-[var(--mote-surface)] px-3.5 py-2 text-[12px] text-[var(--mote-text-secondary)] shadow-[var(--mote-shadow-subtle)]">
+                        <span className="truncate text-[var(--mote-text-muted)]">
+                          {t("main.historyWindowHint")}
+                        </span>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={loadingNewer}
+                            onClick={() => void loadNewerStream()}
+                            className="inline-flex items-center gap-1 rounded-lg bg-[var(--mote-hover)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--mote-text)] transition-colors hover:bg-[var(--mote-active)] disabled:opacity-50"
                           >
-                            <span className="text-[11.5px] font-medium tracking-wide text-[var(--mote-text-muted)]">
-                              {row.label}
+                            <ArrowUp className="h-3 w-3" />
+                            <span>
+                              {loadingNewer ? t("main.loadingNewer") : t("main.loadNewer")}
                             </span>
-                            <div className="h-px flex-1 bg-[var(--mote-border)]" />
-                          </div>
-                        ) : (
-                          <StreamCardItem noteId={row.noteId} isTrash={isTrash} />
-                        )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void resetToLatestStream()}
+                            className="inline-flex items-center gap-1 rounded-lg bg-[var(--mote-accent-soft)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--mote-accent)] transition-opacity hover:opacity-85"
+                          >
+                            <ChevronsUp className="h-3 w-3" />
+                            <span>{t("main.backToLatest")}</span>
+                          </button>
+                        </div>
                       </div>
-                    );
-                  })}
+                    )}
+                  </div>
                 </div>
-              )}
 
-              <div className="py-8 text-center text-[12px] text-[var(--mote-text-muted)]/80">
-                {loadingMore
-                  ? t("main.loadingMore")
-                  : hasMore
-                    ? t("main.scrollForMore")
-                    : streamOrderIds.length > 0
-                      ? t("main.reachedBottom", { count: streamOrderIds.length })
-                      : null}
+                <main className="mx-auto w-full max-w-[760px] px-6 pb-28">
+                  {loading && streamOrderIds.length === 0 ? (
+                    <div className="py-16 text-center text-[13px] text-[var(--mote-text-muted)]">
+                      {t("main.loadingCards")}
+                    </div>
+                  ) : streamRows.length === 0 ? (
+                    <div className="py-20 text-center">
+                      <p className="text-[14px] text-[var(--mote-text-secondary)]">
+                        {lensOn
+                          ? t("main.emptyLens")
+                          : isTrash
+                            ? t("main.emptyTrash")
+                            : currentTopic
+                              ? t("main.emptyTopic", { topic: currentTopic })
+                              : t("main.emptyAll")}
+                      </p>
+                      {lensOn && (
+                        <button
+                          type="button"
+                          onClick={() => void clearLens()}
+                          className="mt-3 rounded-lg bg-[var(--mote-accent-soft)] px-3 py-1 text-[12px] text-[var(--mote-accent)]"
+                        >
+                          {t("main.clearFilter")}
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <div
+                      ref={listContainerRef}
+                      className="relative mt-5 w-full"
+                      style={{ height: `${virtualizer.getTotalSize()}px` }}
+                    >
+                      {virtualItems.map((virtualRow) => {
+                        const row = streamRows[virtualRow.index];
+                        if (!row) return null;
+                        const isCardEditing =
+                          row.kind === "card" && editingCardId === row.noteId;
+                        return (
+                          <div
+                            key={virtualRow.key}
+                            data-index={virtualRow.index}
+                            ref={virtualizer.measureElement}
+                            className={`absolute left-0 top-0 w-full ${
+                              row.kind === "card"
+                                ? isCardEditing
+                                  ? "z-20 pb-2.5"
+                                  : "z-0 pb-2.5 hover:z-20 focus-within:z-20"
+                                : row.isFirst
+                                  ? "pt-0 pb-2.5"
+                                  : "pt-5 pb-2.5"
+                            }`}
+                            style={{
+                              transform: `translateY(${virtualRow.start - virtualizer.options.scrollMargin}px)`,
+                            }}
+                          >
+                            {row.kind === "day-header" ? (
+                              <div
+                                id={`stream-day-${row.dayKey}`}
+                                className="flex items-center gap-3 px-1 select-none"
+                              >
+                                <span className="text-[11.5px] font-medium tracking-wide text-[var(--mote-text-muted)]">
+                                  {row.label}
+                                </span>
+                                <div className="h-px flex-1 bg-[var(--mote-border)]" />
+                              </div>
+                            ) : (
+                              <StreamCardItem noteId={row.noteId} isTrash={isTrash} />
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <div className="py-8 text-center text-[12px] text-[var(--mote-text-muted)]/80">
+                    {loadingMore
+                      ? t("main.loadingMore")
+                      : hasMore
+                        ? t("main.scrollForMore")
+                        : streamOrderIds.length > 0
+                          ? t("main.reachedBottom", { count: streamOrderIds.length })
+                          : null}
+                  </div>
+                </main>
               </div>
-            </main>
-          </div>
 
-          <TimelineScrubber />
+              <TimelineScrubber />
+            </div>
+          )}
         </div>
 
         {/* 合并模式提示条 */}
@@ -876,58 +955,59 @@ export function MainWindow() {
           )}
         </AnimatePresence>
 
-        {/* 主题重洗实时进度胶囊 */}
-        <AnimatePresence>
-          {reclustering && (
-            <m.div
-              key="mote-recluster-progress"
-              initial={{ opacity: 0, y: 10 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: 8 }}
-              transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
-              className="pointer-events-none absolute bottom-6 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2.5 rounded-full border border-[var(--mote-accent)]/35 bg-[var(--mote-surface-elevated)] px-4 py-1.5 text-[12px] text-[var(--mote-text)] shadow-[var(--mote-shadow-float)]"
-            >
-              <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--mote-accent)]" />
-              <span className="tabular-nums">
-                {reclusterProgress && reclusterProgress.total > 0
-                  ? t("main.reclusterProgress", {
-                      scanned: reclusterProgress.scanned,
-                      total: reclusterProgress.total,
-                    })
-                  : t("settings.ai.reclustering")}
-              </span>
-              {reclusterProgress && reclusterProgress.total > 0 && (
-                <div className="h-1.5 w-20 overflow-hidden rounded-full bg-[var(--mote-hover)]">
-                  <div
-                    className="h-full rounded-full bg-[var(--mote-accent)] transition-all duration-150"
-                    style={{
-                      width: `${Math.min(
-                        100,
-                        Math.round(
-                          (reclusterProgress.scanned / reclusterProgress.total) * 100,
-                        ),
-                      )}%`,
-                    }}
-                  />
-                </div>
-              )}
-            </m.div>
-          )}
-        </AnimatePresence>
+        {/* 底部通知堆叠区：分类体检撤销胶囊与系统轻提示解耦并存，互不遮蔽 */}
+        <div className="pointer-events-none absolute bottom-6 left-1/2 z-50 flex -translate-x-1/2 flex-col items-center gap-2">
+          {noticeToast &&
+            !undoToast &&
+            !mergeSourceId &&
+            !(view.kind === "trash" && trashSelectMode) && (
+              <div
+                key={noticeToast.id}
+                className="anim-qc-enter pointer-events-none rounded-full border border-[var(--mote-border-strong)] bg-[var(--mote-surface-elevated)] px-4 py-1.5 text-[12px] text-[var(--mote-text-secondary)] shadow-[var(--mote-shadow-subtle)]"
+              >
+                {noticeToast.message}
+              </div>
+            )}
 
-        {/* 系统轻提示 */}
-        {noticeToast &&
-          !reclustering &&
-          !undoToast &&
-          !mergeSourceId &&
-          !(view.kind === "trash" && trashSelectMode) && (
-            <div
-              key={noticeToast.id}
-              className="anim-qc-enter pointer-events-none absolute bottom-6 left-1/2 z-40 -translate-x-1/2 rounded-full border border-[var(--mote-border-strong)] bg-[var(--mote-surface-elevated)] px-4 py-1.5 text-[12px] text-[var(--mote-text-secondary)] shadow-[var(--mote-shadow-subtle)]"
-            >
-              {noticeToast.message}
-            </div>
-          )}
+          <AnimatePresence>
+            {lastAppliedAuditUndo &&
+              !undoToast &&
+              !mergeSourceId &&
+              !(view.kind === "trash" && trashSelectMode) && (
+                <m.div
+                  key={`audit-undo-${lastAppliedAuditUndo.auditId}`}
+                  initial={{ opacity: 0, y: 12 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: 8 }}
+                  transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
+                  className="pointer-events-auto flex items-center gap-2.5 rounded-full border border-[var(--mote-border-strong)] bg-[var(--mote-surface-elevated)] py-1.5 pl-4 pr-2 text-[12.5px] text-[var(--mote-text)] shadow-[var(--mote-shadow-float)]"
+                >
+                  <span>
+                    {t("audit.appliedNotice", {
+                      updated: lastAppliedAuditUndo.updatedNotes,
+                      merged: lastAppliedAuditUndo.mergedStreams,
+                    })}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void undoLastClassificationAudit()}
+                    className="flex items-center gap-1 rounded-full bg-[var(--mote-accent-soft)] px-2.5 py-0.5 text-[12px] font-medium text-[var(--mote-accent)] transition-opacity hover:opacity-85"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    <span>{t("audit.undoAction")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={dismissAuditUndoToast}
+                    aria-label={t("common.close")}
+                    className="flex h-5 w-5 items-center justify-center rounded-full text-[var(--mote-text-muted)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </m.div>
+              )}
+          </AnimatePresence>
+        </div>
       </div>
 
       <CardMotionOverlay />
@@ -943,6 +1023,13 @@ export function MainWindow() {
         <ErrorBoundary>
           <Suspense fallback={null}>
             <QuickSearchModal />
+          </Suspense>
+        </ErrorBoundary>
+      )}
+      {auditModalOpen && (
+        <ErrorBoundary>
+          <Suspense fallback={null}>
+            <ClassificationAuditModal />
           </Suspense>
         </ErrorBoundary>
       )}

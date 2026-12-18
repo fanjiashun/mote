@@ -2,7 +2,7 @@ use chrono::{DateTime, Local};
 use rand::Rng;
 
 use crate::error::{MoteError, Result};
-use crate::model::{NoteMeta, TitleSource};
+use crate::model::{NoteKind, NoteMeta, TitleSource};
 
 const ID_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
 
@@ -150,6 +150,10 @@ pub fn try_rewrite_topics_and_version_fast(
     let mut i = 0usize;
     while i < lines.len() {
         let line = lines[i];
+        if line.starts_with("topic_sources:") {
+            // 含单标签来源映射时回退完整 YAML 序列化，确保 topics 与 topic_sources 严格一致
+            return Ok(None);
+        }
         if let Some(val) = line.strip_prefix("topics_locked:") {
             if val.trim() == "true" {
                 locked = true;
@@ -269,6 +273,8 @@ pub fn fallback_meta_from_raw(id: String, body: &str, now: DateTime<Local>) -> N
         version: 1,
         topics: Vec::new(),
         topics_locked: false,
+        topic_sources: std::collections::BTreeMap::new(),
+        note_kind: NoteKind::Note,
         tags: Vec::new(),
         summary: body.chars().take(120).collect(),
         has_image: false,
@@ -297,6 +303,8 @@ mod tests {
             version: 2,
             topics: vec!["产品设计".into(), "架构".into()],
             topics_locked: true,
+            topic_sources: std::collections::BTreeMap::new(),
+            note_kind: NoteKind::Note,
             tags: vec!["mote".into(), "极简".into()],
             summary: "一句话摘要".into(),
             has_image: true,
@@ -338,6 +346,8 @@ mod tests {
             version: 1,
             topics: vec!["测试".into()],
             topics_locked: false,
+            topic_sources: std::collections::BTreeMap::new(),
+            note_kind: NoteKind::Note,
             tags: Vec::new(),
             summary: "摘要".into(),
             has_image: false,
@@ -365,5 +375,51 @@ mod tests {
         let (hr_meta, hr_body) = parse_note_file(hr_only).unwrap();
         assert!(hr_meta.is_none());
         assert_eq!(hr_body, hr_only);
+    }
+
+    #[test]
+    fn legacy_frontmatter_with_entity_fields_deserializes_and_strips_on_save() {
+        let legacy_raw = r#"---
+id: 20261217-120000-leg1
+title: 远邦需求同步
+title_source: user
+created_at: 2026-12-17T12:00:00+08:00
+updated_at: 2026-12-17T12:00:00+08:00
+version: 3
+topics:
+- 远邦
+- 销售流程需求
+topics_locked: false
+entities:
+- 远邦
+pending_entities:
+- 滤芯客户
+entities_locked: true
+note_kind: meeting
+tags:
+- 需求
+summary: 远邦需求摘要
+has_image: false
+has_code: false
+has_todo: false
+has_link: false
+has_audio: false
+---
+
+正文完好保留
+"#;
+        let (parsed_meta, body) = parse_note_file(legacy_raw).unwrap();
+        let meta = parsed_meta.expect("legacy frontmatter should parse cleanly");
+        assert_eq!(meta.id, "20261217-120000-leg1");
+        assert_eq!(meta.topics, vec!["远邦", "销售流程需求"]);
+        assert_eq!(meta.note_kind, NoteKind::Meeting);
+        assert_eq!(body.trim(), "正文完好保留");
+
+        // 重新写盘时不再输出任何遗留实体字段
+        let rewritten = serialize_note_file(&meta, &body).unwrap();
+        assert!(!rewritten.contains("entities:"));
+        assert!(!rewritten.contains("pending_entities:"));
+        assert!(!rewritten.contains("entities_locked:"));
+        assert!(rewritten.contains("note_kind: meeting"));
     }
 }

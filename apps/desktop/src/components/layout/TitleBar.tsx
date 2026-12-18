@@ -6,7 +6,7 @@ import {
   Settings,
   Sun,
   Moon,
-  RefreshCw,
+  ShieldCheck,
   Trash2,
   ChevronDown,
   Pin,
@@ -14,16 +14,17 @@ import {
   Check,
   AlignJustify,
   Rows3,
-  PanelLeftOpen,
+  PanelLeft,
   ArrowUpCircle,
+  Compass,
 } from "lucide-react";
 import { hasUnignoredUpdate, useMoteStore } from "@/store/useMoteStore";
 import { useI18n } from "@/i18n";
 import { isImeComposing } from "@/lib/ime";
-import type { ThemePreference } from "@/types/mote";
+import { getViewTopics, type ThemePreference } from "@/types/mote";
 
 interface StreamMenuOption {
-  kind: "all" | "topic";
+  kind: "all" | "explorer" | "topic";
   name: string;
   count: number;
   pinned: boolean;
@@ -56,7 +57,7 @@ export function TitleBar({ sidebarVisible, canToggleSidebar }: TitleBarProps) {
   const setQuickSearchOpen = useMoteStore((s) => s.setQuickSearchOpen);
   const openSettings = useMoteStore((s) => s.openSettings);
   const setThemePreference = useMoteStore((s) => s.setThemePreference);
-  const triggerRecluster = useMoteStore((s) => s.triggerRecluster);
+  const startClassificationAudit = useMoteStore((s) => s.startClassificationAudit);
 
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [newStreamName, setNewStreamName] = useState("");
@@ -100,6 +101,15 @@ export function TitleBar({ sidebarVisible, canToggleSidebar }: TitleBarProps) {
   }, [menuOpen, switcherOpen]);
 
   const pinnedStreams = config?.pinned_streams ?? [];
+  const currentTopic = useMemo(() => getViewTopics(view)[0] ?? null, [view]);
+
+  const totalStreamCount = useMemo(() => {
+    const names = new Set<string>();
+    for (const name of pinnedStreams) names.add(name);
+    for (const item of taxonomy?.active_topics ?? []) names.add(item.name);
+    for (const item of taxonomy?.archived_topics ?? []) names.add(item.name);
+    return names.size;
+  }, [pinnedStreams, taxonomy]);
 
   const options = useMemo<StreamMenuOption[]>(() => {
     const list: StreamMenuOption[] = [
@@ -110,16 +120,23 @@ export function TitleBar({ sidebarVisible, canToggleSidebar }: TitleBarProps) {
         pinned: false,
         archived: false,
       },
+      {
+        kind: "explorer",
+        name: t("sidebar.allStreams"),
+        count: totalStreamCount,
+        pinned: false,
+        archived: false,
+      },
     ];
 
     const countMap = new Map<string, number>();
     const archivedSet = new Set<string>();
-    for (const t of taxonomy?.active_topics ?? []) {
-      countMap.set(t.name, t.note_count);
+    for (const item of taxonomy?.active_topics ?? []) {
+      countMap.set(item.name, item.note_count);
     }
-    for (const t of taxonomy?.archived_topics ?? []) {
-      countMap.set(t.name, t.note_count);
-      archivedSet.add(t.name);
+    for (const item of taxonomy?.archived_topics ?? []) {
+      countMap.set(item.name, item.note_count);
+      archivedSet.add(item.name);
     }
 
     const seen = new Set<string>();
@@ -134,32 +151,33 @@ export function TitleBar({ sidebarVisible, canToggleSidebar }: TitleBarProps) {
         archived: archivedSet.has(name),
       });
     }
-    for (const t of taxonomy?.active_topics ?? []) {
-      if (seen.has(t.name)) continue;
-      seen.add(t.name);
+    for (const item of taxonomy?.active_topics ?? []) {
+      if (seen.has(item.name)) continue;
+      seen.add(item.name);
       list.push({
         kind: "topic",
-        name: t.name,
-        count: t.note_count,
+        name: item.name,
+        count: item.note_count,
         pinned: false,
         archived: false,
       });
     }
-    for (const t of taxonomy?.archived_topics ?? []) {
-      if (seen.has(t.name)) continue;
-      seen.add(t.name);
+    for (const item of taxonomy?.archived_topics ?? []) {
+      if (seen.has(item.name)) continue;
+      seen.add(item.name);
       list.push({
         kind: "topic",
-        name: t.name,
-        count: t.note_count,
+        name: item.name,
+        count: item.note_count,
         pinned: false,
         archived: true,
       });
     }
-    if (view.kind === "topic" && !seen.has(view.topic)) {
+    if (currentTopic && !seen.has(currentTopic)) {
+      seen.add(currentTopic);
       list.push({
         kind: "topic",
-        name: view.topic,
+        name: currentTopic,
         count: 0,
         pinned: false,
         archived: false,
@@ -167,7 +185,7 @@ export function TitleBar({ sidebarVisible, canToggleSidebar }: TitleBarProps) {
     }
 
     return list;
-  }, [pinnedStreams, taxonomy, view, t]);
+  }, [pinnedStreams, taxonomy, currentTopic, totalStreamCount, t]);
 
   // 打开下拉时默认高亮当前所在瀑布流
   useEffect(() => {
@@ -180,10 +198,12 @@ export function TitleBar({ sidebarVisible, canToggleSidebar }: TitleBarProps) {
     const idx = options.findIndex((opt) =>
       opt.kind === "all"
         ? view.kind === "all"
-        : view.kind === "topic" && view.topic === opt.name,
+        : opt.kind === "explorer"
+          ? view.kind === "explorer"
+          : currentTopic === opt.name,
     );
     setActiveIdx(idx >= 0 ? idx : 0);
-  }, [switcherOpen, options, view]);
+  }, [switcherOpen, options, view, currentTopic]);
 
   // 下拉面板键盘导航
   useEffect(() => {
@@ -209,7 +229,11 @@ export function TitleBar({ sidebarVisible, canToggleSidebar }: TitleBarProps) {
         if (opt) {
           setSwitcherOpen(false);
           void setView(
-            opt.kind === "all" ? { kind: "all" } : { kind: "topic", topic: opt.name },
+            opt.kind === "all"
+              ? { kind: "all" }
+              : opt.kind === "explorer"
+                ? { kind: "explorer" }
+                : { kind: "topic", topic: opt.name },
           );
         }
       }
@@ -256,16 +280,22 @@ export function TitleBar({ sidebarVisible, canToggleSidebar }: TitleBarProps) {
   const currentLabel =
     view.kind === "all"
       ? t("common.all")
-      : view.kind === "trash"
-        ? t("common.trash")
-        : view.topic;
+      : view.kind === "explorer"
+        ? t("titlebar.explorerTitle")
+        : view.kind === "trash"
+          ? t("common.trash")
+          : (currentTopic ?? t("common.all"));
 
   const currentCount =
     view.kind === "all"
       ? taxonomy?.total_notes
-      : view.kind === "trash"
-        ? undefined
-        : options.find((o) => o.kind === "topic" && o.name === view.topic)?.count;
+      : view.kind === "explorer"
+        ? totalStreamCount
+        : view.kind === "trash"
+          ? undefined
+          : currentTopic
+            ? options.find((o) => o.kind === "topic" && o.name === currentTopic)?.count
+            : undefined;
 
   const currentTheme: ThemePreference = config?.theme ?? "system";
   const isEffectiveDark =
@@ -289,20 +319,24 @@ export function TitleBar({ sidebarVisible, canToggleSidebar }: TitleBarProps) {
             type="button"
             onClick={() => setSidebarOpen(true)}
             title={t("sidebar.expand")}
+            aria-label={t("sidebar.expand")}
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--mote-text-secondary)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
           >
-            <PanelLeftOpen className="h-4 w-4" strokeWidth={1.7} />
+            <PanelLeft className="h-4 w-4" strokeWidth={1.7} />
           </button>
         )}
 
         {sidebarVisible ? (
-          <div className="flex min-w-0 items-center gap-2 px-1" data-tauri-drag-region>
+          <div className="flex min-w-0 items-center gap-1.5 px-1" data-tauri-drag-region>
             <span className="max-w-[260px] truncate text-[13px] font-medium text-[var(--mote-text)]">
               {currentLabel}
             </span>
+
             {typeof currentCount === "number" && (
-              <span className="text-[11.5px] font-normal tabular-nums text-[var(--mote-text-muted)]">
-                {currentCount}
+              <span className="shrink-0 text-[11.5px] font-normal tabular-nums text-[var(--mote-text-muted)]">
+                {view.kind === "explorer"
+                  ? t("titlebar.explorerCount", { count: currentCount })
+                  : currentCount}
               </span>
             )}
           </div>
@@ -339,11 +373,21 @@ export function TitleBar({ sidebarVisible, canToggleSidebar }: TitleBarProps) {
                   const selected =
                     opt.kind === "all"
                       ? view.kind === "all"
-                      : view.kind === "topic" && view.topic === opt.name;
+                      : opt.kind === "explorer"
+                        ? view.kind === "explorer"
+                        : currentTopic === opt.name;
                   const isHighlighted = idx === activeIdx;
                   return (
-                    <div key={opt.kind === "all" ? "__all__" : opt.name}>
-                      {idx === 1 && (
+                    <div
+                      key={
+                        opt.kind === "all"
+                          ? "__all__"
+                          : opt.kind === "explorer"
+                            ? "__explorer__"
+                            : opt.name
+                      }
+                    >
+                      {idx === 2 && (
                         <div className="my-1 h-px bg-[var(--mote-border)]" />
                       )}
                       {renamingStream === opt.name && opt.kind === "topic" ? (
@@ -384,15 +428,19 @@ export function TitleBar({ sidebarVisible, canToggleSidebar }: TitleBarProps) {
                             void setView(
                               opt.kind === "all"
                                 ? { kind: "all" }
-                                : { kind: "topic", topic: opt.name },
+                                : opt.kind === "explorer"
+                                  ? { kind: "explorer" }
+                                  : { kind: "topic", topic: opt.name },
                             );
                           }}
                           className="flex min-w-0 flex-1 items-center gap-2 text-left"
                         >
                           <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
-                            {selected && (
+                            {selected ? (
                               <Check className="h-3.5 w-3.5 text-[var(--mote-accent)]" />
-                            )}
+                            ) : opt.kind === "explorer" ? (
+                              <Compass className="h-3.5 w-3.5 text-[var(--mote-text-muted)]" />
+                            ) : null}
                           </span>
                           <span
                             className={`truncate ${
@@ -543,7 +591,11 @@ export function TitleBar({ sidebarVisible, canToggleSidebar }: TitleBarProps) {
         <button
           type="button"
           onClick={() => setQuickSearchOpen(true)}
-          title={t("titlebar.searchTooltip")}
+          title={
+            currentTopic
+              ? t("titlebar.searchInStreamTooltip", { topic: currentTopic })
+              : t("titlebar.searchTooltip")
+          }
           className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--mote-text-secondary)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
         >
           <Search className="h-3.5 w-3.5" strokeWidth={1.8} />
@@ -605,12 +657,12 @@ export function TitleBar({ sidebarVisible, canToggleSidebar }: TitleBarProps) {
                 type="button"
                 onClick={() => {
                   setMenuOpen(false);
-                  void triggerRecluster();
+                  void startClassificationAudit();
                 }}
                 className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-[var(--mote-text)] transition-colors hover:bg-[var(--mote-hover)]"
               >
-                <RefreshCw className="h-3.5 w-3.5 shrink-0 text-[var(--mote-text-secondary)]" />
-                <span className="truncate">{t("titlebar.recluster")}</span>
+                <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[var(--mote-text-secondary)]" />
+                <span className="truncate">{t("audit.menuEntry")}</span>
               </button>
 
               <div className="my-1 h-px bg-[var(--mote-border)]" />

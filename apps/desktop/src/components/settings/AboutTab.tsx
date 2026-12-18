@@ -86,8 +86,9 @@ export function AboutTab({ config, commitPatch }: AboutTabProps) {
     };
   }, []);
 
-  const currentVersion =
-    appInfo?.version ?? updateState?.current_version ?? "0.1.0";
+  const rawVersion =
+    appInfo?.version?.trim() || updateState?.current_version?.trim() || "";
+  const currentVersion = rawVersion || "—";
   const status = updateState?.status ?? "idle";
   const available = updateState?.available ?? null;
   const isChecking = status === "checking";
@@ -140,7 +141,7 @@ export function AboutTab({ config, commitPatch }: AboutTabProps) {
 
   const handleCopyDiagnostics = async () => {
     const lines = [
-      `Mote v${currentVersion}${appInfo?.is_dev ? " (dev)" : ""}`,
+      `Mote ${rawVersion ? `v${rawVersion}` : "(version pending)"}${appInfo?.is_dev ? " (dev)" : ""}`,
       `Platform: ${appInfo?.platform_label ?? "macOS"} (${appInfo?.os ?? "macos"}/${appInfo?.arch ?? "unknown"})`,
       ...(appInfo?.cli_version ? [`CLI: v${appInfo.cli_version}`] : []),
       `Updater: ${inAppReady ? "in-app (minisign)" : "github-releases"}`,
@@ -204,7 +205,7 @@ export function AboutTab({ config, commitPatch }: AboutTabProps) {
                   {appInfo?.name ?? "Mote"}
                 </h3>
                 <span className="rounded-md bg-[var(--mote-hover)] px-1.5 py-0.5 font-mono text-[11.5px] font-medium text-[var(--mote-text)]">
-                  v{currentVersion}
+                  {rawVersion ? `v${rawVersion}` : currentVersion}
                 </span>
                 {appInfo?.is_dev && (
                   <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-700 dark:text-amber-300">

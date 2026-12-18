@@ -44,6 +44,24 @@ pub struct GlobalConfig {
     /// 自动归类总开关（默认开启本地规则+原型）
     #[serde(default = "default_auto_organize_enabled")]
     pub auto_organize_enabled: bool,
+    /// 允许 AI 一键体检调整用户手动设置的分类（默认关闭：手动分类永不自动改动）
+    #[serde(default)]
+    pub audit_allow_modify_manual: bool,
+    /// 一键体检时将导入来源的分类视同手动完全保护（默认关闭：导入标签默认保留，仅明显矛盾时出建议且默认不勾选）
+    #[serde(default)]
+    pub audit_treat_imported_as_manual: bool,
+    /// 允许 AI 自动新建瀑布流（默认开启）
+    #[serde(default = "default_auto_create_stream_enabled")]
+    pub auto_create_stream_enabled: bool,
+    /// 一键体检时允许拆分历史大杂烩流并聚出新流（默认开启）
+    #[serde(default = "default_audit_split_mixed_streams")]
+    pub audit_split_mixed_streams: bool,
+    /// 极短随手记 / 零散生活杂记的默认去向："quick_notes"（归入「随手记」，默认） | "uncategorized"（留白在「全部」）
+    #[serde(default = "default_short_note_fallback_mode")]
+    pub short_note_fallback_mode: String,
+    /// 高级：用户自由填写的额外分类偏好指令（追加至 AI 分类提示词）
+    #[serde(default)]
+    pub custom_classification_prompt: String,
     /// 可选 OpenAI 兼容 / Ollama LLM 接口地址
     #[serde(default)]
     pub llm_base_url: Option<String>,
@@ -65,6 +83,9 @@ pub struct GlobalConfig {
     /// 用户固定/创建的顶部命名无限流列表（流 = 主题切片，底层仍为扁平 Markdown）
     #[serde(default)]
     pub pinned_streams: Vec<String>,
+    /// 侧边栏瀑布流默认展示上限（默认 8；用户手动固定的流可越权显示，容器始终受最大高度约束）
+    #[serde(default = "default_sidebar_stream_limit")]
+    pub sidebar_stream_limit: u32,
     /// 本地离线语音识别（ASR）模型预设
     #[serde(default)]
     pub asr_preset: AsrPreset,
@@ -139,12 +160,28 @@ fn default_active_topic_days() -> u32 {
     30
 }
 
+fn default_sidebar_stream_limit() -> u32 {
+    8
+}
+
 fn default_quick_capture_shortcut() -> String {
     "Alt+Space".to_string()
 }
 
 fn default_auto_organize_enabled() -> bool {
     true
+}
+
+fn default_auto_create_stream_enabled() -> bool {
+    true
+}
+
+fn default_audit_split_mixed_streams() -> bool {
+    true
+}
+
+fn default_short_note_fallback_mode() -> String {
+    "quick_notes".to_string()
 }
 
 fn default_asr_language() -> String {
@@ -171,6 +208,12 @@ impl Default for GlobalConfig {
             quick_capture_shortcut: default_quick_capture_shortcut(),
             quick_search_shortcut: None,
             auto_organize_enabled: default_auto_organize_enabled(),
+            audit_allow_modify_manual: false,
+            audit_treat_imported_as_manual: false,
+            auto_create_stream_enabled: default_auto_create_stream_enabled(),
+            audit_split_mixed_streams: default_audit_split_mixed_streams(),
+            short_note_fallback_mode: default_short_note_fallback_mode(),
+            custom_classification_prompt: String::new(),
             llm_base_url: None,
             llm_api_key: None,
             llm_model: None,
@@ -178,6 +221,7 @@ impl Default for GlobalConfig {
             embedding_api_key: None,
             embedding_api_model: None,
             pinned_streams: Vec::new(),
+            sidebar_stream_limit: default_sidebar_stream_limit(),
             asr_preset: AsrPreset::default(),
             asr_language: default_asr_language(),
             asr_api_base_url: None,
@@ -330,6 +374,7 @@ trash_retention_days = 14
         let cfg: GlobalConfig = toml::from_str(legacy_toml).unwrap();
         assert_eq!(cfg.vault_path, PathBuf::from("/tmp/my-mote"));
         assert_eq!(cfg.trash_retention_days, 14);
+        assert_eq!(cfg.sidebar_stream_limit, 8);
         assert_eq!(cfg.theme, ThemeMode::System);
         assert_eq!(cfg.quick_capture_shortcut, "Alt+Space");
         assert_eq!(cfg.quick_search_shortcut, None);

@@ -3,6 +3,8 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   ActiveRecordingState,
   AppInfoDto,
+  ApplyAuditNoteChange,
+  ApplyAuditResult,
   AppStateDto,
   AskNotesResponse,
   AsrConnectionTestResult,
@@ -12,17 +14,20 @@ import type {
   AsrPresetsSnapshot,
   AsrSmokeTestResult,
   AudioPermissionStatus,
+  ClassificationAuditReport,
+  ClassificationRules,
   EcosystemStatus,
   EmbeddingPreset,
   GlobalConfig,
   InstallSkillResult,
   LlmConnectionTestResult,
+  MarkStreamSourceResult,
   MeetingTemplate,
   ModelPresetsSnapshot,
   Note,
+  NoteKind,
   NoteSummary,
-  ReclusterMapping,
-  ReclusterReport,
+  ParsedNaturalQuery,
   RelatedNotesResult,
   SaveAttachmentResult,
   SaveTemplateInput,
@@ -30,14 +35,19 @@ import type {
   SearchNotesParams,
   StopRecordingResult,
   StreamCard,
+  StreamMergeProposal,
   StreamPage,
   StreamQueryParams,
   SummaryApplyMode,
   TaxonomyOverview,
   TimelineMonth,
+  TopicSource,
   TranscriptResponse,
+  UndoAuditResult,
   UpdateStateDto,
 } from "@/types/mote";
+import { normalizeTopicList } from "@/types/mote";
+import type { StreamExplorerData } from "@/types/explorer";
 
 declare global {
   interface Window {
@@ -267,28 +277,25 @@ export const moteApi = {
 
   async listNotes(params?: {
     topic?: string | null;
+    topics?: string[] | null;
     tag?: string | null;
     uncategorizedOnly?: boolean | null;
+    noteKind?: NoteKind | null;
     limit?: number | null;
     offset?: number | null;
   }): Promise<NoteSummary[]> {
     if (isTauriEnv()) {
       return invoke<NoteSummary[]>("list_notes", {
         topic: params?.topic ?? null,
+        topics: params?.topics && params.topics.length > 0 ? params.topics : null,
         tag: params?.tag ?? null,
         uncategorizedOnly: params?.uncategorizedOnly ?? null,
+        noteKind: params?.noteKind ?? null,
         limit: params?.limit ?? null,
         offset: params?.offset ?? null,
       });
     }
     return (await getMockApi()).listNotes(params);
-  },
-
-  async listTrash(): Promise<NoteSummary[]> {
-    if (isTauriEnv()) {
-      return invoke<NoteSummary[]>("list_trash");
-    }
-    return (await getMockApi()).listTrash();
   },
 
   async getNote(id: string): Promise<Note> {
@@ -378,12 +385,15 @@ export const moteApi = {
       return invoke<SearchHit[]>("search_notes", {
         query: params.query,
         topic: params.topic ?? null,
+        topics: params.topics && params.topics.length > 0 ? params.topics : null,
+        softTopics: params.softTopics ?? null,
         tag: params.tag ?? null,
         uncategorizedOnly: params.uncategorizedOnly ?? null,
         hasImage: params.hasImage ?? null,
         hasCode: params.hasCode ?? null,
         hasTodo: params.hasTodo ?? null,
         hasLink: params.hasLink ?? null,
+        noteKind: params.noteKind ?? null,
         since: params.since ?? null,
         until: params.until ?? null,
         days: params.days ?? null,
@@ -395,11 +405,31 @@ export const moteApi = {
     return (await getMockApi()).searchNotes(params);
   },
 
-  async askNotes(question: string, limit = 5): Promise<AskNotesResponse> {
+  async askNotes(
+    question: string,
+    limit = 5,
+    topics?: string[] | null,
+  ): Promise<AskNotesResponse> {
+    const cleanedTopics = topics ? normalizeTopicList(topics).slice(0, 1) : [];
     if (isTauriEnv()) {
-      return invoke<AskNotesResponse>("ask_notes", { question, limit });
+      return invoke<AskNotesResponse>("ask_notes", {
+        question,
+        limit,
+        topics: cleanedTopics.length > 0 ? cleanedTopics : null,
+      });
     }
-    return (await getMockApi()).askNotes(question, limit);
+    return (await getMockApi()).askNotes(
+      question,
+      limit,
+      cleanedTopics.length > 0 ? cleanedTopics : null,
+    );
+  },
+
+  async parseNaturalQuery(query: string): Promise<ParsedNaturalQuery> {
+    if (isTauriEnv()) {
+      return invoke<ParsedNaturalQuery>("parse_natural_query", { query });
+    }
+    return (await getMockApi()).parseNaturalQuery(query);
   },
 
   async relatedNotes(id: string, limit = 20): Promise<RelatedNotesResult> {
@@ -416,13 +446,88 @@ export const moteApi = {
     return (await getMockApi()).listTaxonomy();
   },
 
-  async reclusterTopics(mappings?: ReclusterMapping[] | null): Promise<ReclusterReport> {
+  async getStreamExplorer(params?: {
+    query?: string | null;
+    selectedTopics?: string[] | null;
+    includeArchived?: boolean | null;
+    since?: string | null;
+    until?: string | null;
+  }): Promise<StreamExplorerData> {
+    const query = params?.query?.trim() ? params.query.trim() : null;
+    const selectedTopics =
+      params?.selectedTopics && params.selectedTopics.length > 0
+        ? params.selectedTopics
+        : null;
+    const includeArchived =
+      typeof params?.includeArchived === "boolean" ? params.includeArchived : null;
+    const since = params?.since?.trim() ? params.since.trim() : null;
+    const until = params?.until?.trim() ? params.until.trim() : null;
     if (isTauriEnv()) {
-      return invoke<ReclusterReport>("recluster_topics", {
-        mappings: mappings ?? null,
+      return invoke<StreamExplorerData>("get_stream_explorer", {
+        query,
+        selectedTopics,
+        includeArchived,
+        since,
+        until,
       });
     }
-    return (await getMockApi()).reclusterTopics(mappings);
+    return (await getMockApi()).getStreamExplorer({
+      query,
+      selectedTopics,
+      includeArchived,
+      since,
+      until,
+    });
+  },
+
+  async auditClassification(): Promise<ClassificationAuditReport> {
+    if (isTauriEnv()) {
+      return invoke<ClassificationAuditReport>("audit_classification");
+    }
+    return (await getMockApi()).auditClassification();
+  },
+
+  async applyClassificationAudit(params: {
+    auditId: string;
+    changes: ApplyAuditNoteChange[];
+    streamMerges?: StreamMergeProposal[] | null;
+  }): Promise<ApplyAuditResult> {
+    if (isTauriEnv()) {
+      return invoke<ApplyAuditResult>("apply_classification_audit", {
+        auditId: params.auditId,
+        changes: params.changes,
+        streamMerges: params.streamMerges ?? null,
+      });
+    }
+    return (await getMockApi()).applyClassificationAudit(params);
+  },
+
+  async undoClassificationAudit(auditId: string): Promise<UndoAuditResult> {
+    if (isTauriEnv()) {
+      return invoke<UndoAuditResult>("undo_classification_audit", { auditId });
+    }
+    return (await getMockApi()).undoClassificationAudit(auditId);
+  },
+
+  async getClassificationRules(): Promise<ClassificationRules> {
+    if (isTauriEnv()) {
+      return invoke<ClassificationRules>("get_classification_rules");
+    }
+    return (await getMockApi()).getClassificationRules();
+  },
+
+  async saveClassificationRules(rules: ClassificationRules): Promise<ClassificationRules> {
+    if (isTauriEnv()) {
+      return invoke<ClassificationRules>("save_classification_rules", { rules });
+    }
+    return (await getMockApi()).saveClassificationRules(rules);
+  },
+
+  async markStreamSource(topic: string, source: TopicSource): Promise<MarkStreamSourceResult> {
+    if (isTauriEnv()) {
+      return invoke<MarkStreamSourceResult>("mark_stream_source", { topic, source });
+    }
+    return (await getMockApi()).markStreamSource(topic, source);
   },
 
   async trashNote(id: string): Promise<NoteSummary> {
@@ -552,12 +657,14 @@ export const moteApi = {
     if (isTauriEnv()) {
       return invoke<StreamPage>("list_stream", {
         topic: params.topic ?? null,
+        topics: params.topics && params.topics.length > 0 ? params.topics : null,
         tag: params.tag ?? null,
         query: params.query ?? null,
         hasImage: params.hasImage ?? null,
         hasCode: params.hasCode ?? null,
         hasTodo: params.hasTodo ?? null,
         hasLink: params.hasLink ?? null,
+        noteKind: params.noteKind ?? null,
         uncategorizedOnly: params.uncategorizedOnly ?? false,
         inTrash: params.inTrash ?? false,
         beforeCreatedAt: params.beforeCreatedAt ?? null,
@@ -591,12 +698,14 @@ export const moteApi = {
     if (isTauriEnv()) {
       return invoke<TimelineMonth[]>("list_timeline_months", {
         topic: params.topic ?? null,
+        topics: params.topics && params.topics.length > 0 ? params.topics : null,
         tag: params.tag ?? null,
         query: params.query ?? null,
         hasImage: params.hasImage ?? null,
         hasCode: params.hasCode ?? null,
         hasTodo: params.hasTodo ?? null,
         hasLink: params.hasLink ?? null,
+        noteKind: params.noteKind ?? null,
         uncategorizedOnly: params.uncategorizedOnly ?? false,
         inTrash: params.inTrash ?? false,
       });
@@ -702,14 +811,6 @@ export const moteApi = {
       return;
     }
     await (await getMockApi()).hideQuickCapture();
-  },
-
-  async openMainAndSelect(noteId?: string | null): Promise<void> {
-    if (isTauriEnv()) {
-      await invoke("open_main_and_select", { noteId: noteId ?? null });
-      return;
-    }
-    await (await getMockApi()).openMainAndSelect(noteId);
   },
 
   async getAsrModelStatus(): Promise<AsrModelStatus> {

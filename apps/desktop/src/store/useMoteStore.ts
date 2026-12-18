@@ -10,6 +10,7 @@ import {
 import type {
   ActiveRecordingState,
   AppInfoDto,
+  ApplyAuditNoteChange,
   AsrDownloadAndCheckResult,
   AsrDownloadProgress,
   AsrModelStatus,
@@ -17,13 +18,14 @@ import type {
   AsrPresetsSnapshot,
   AsrSmokeTestResult,
   AudioPermissionStatus,
+  ClassificationAuditProgress,
+  ClassificationAuditReport,
   GlobalConfig,
   MeetingSummaryDeltaEvent,
   MeetingTemplate,
   Note,
+  NoteKind,
   NoteSummary,
-  ReclusterMapping,
-  ReclusterProgress,
   RecordingErrorEvent,
   RecordingLevelEvent,
   RecordingMeta,
@@ -34,6 +36,7 @@ import type {
   StreamCard,
   StreamDensity,
   StreamLens,
+  StreamMergeProposal,
   StreamQueryParams,
   SummaryApplyMode,
   TaxonomyOverview,
@@ -43,6 +46,12 @@ import type {
   TranscriptSegment,
   UpdateStateDto,
 } from "@/types/mote";
+import {
+  getViewTopics,
+  makeTopicView,
+  normalizeTopicList,
+} from "@/types/mote";
+import type { StreamExplorerData } from "@/types/explorer";
 
 export type SettingsTabId =
   | "general"
@@ -111,7 +120,12 @@ export const EMPTY_LENS: StreamLens = {
   hasCode: false,
   hasLink: false,
   uncategorizedOnly: false,
+  noteKind: null,
 };
+
+function hasLlmConfigured(cfg: GlobalConfig | null | undefined): boolean {
+  return Boolean(cfg?.llm_base_url?.trim() && cfg?.llm_model?.trim());
+}
 
 function noteToSummary(meta: Note["meta"]): NoteSummary {
   return {
@@ -131,6 +145,7 @@ function noteToSummary(meta: Note["meta"]): NoteSummary {
     has_todo: meta.has_todo,
     has_link: meta.has_link,
     has_audio: Boolean(meta.has_audio || (meta.recordings && meta.recordings.length > 0)),
+    note_kind: meta.note_kind,
     recording_count: meta.recordings?.length ?? 0,
   };
 }
@@ -140,14 +155,17 @@ function buildStreamParams(
   lens: StreamLens,
   extra?: Partial<StreamQueryParams>,
 ): StreamQueryParams {
+  const viewTopics = getViewTopics(view);
   return {
-    topic: view.kind === "topic" ? view.topic : null,
+    topic: viewTopics.length === 1 ? viewTopics[0] : null,
+    topics: viewTopics.length > 0 ? viewTopics : null,
     inTrash: view.kind === "trash",
     query: lens.query.trim() || null,
     hasTodo: lens.hasTodo ? true : null,
     hasImage: lens.hasImage ? true : null,
     hasCode: lens.hasCode ? true : null,
     hasLink: lens.hasLink ? true : null,
+    noteKind: lens.noteKind ?? null,
     uncategorizedOnly: view.kind === "all" && lens.uncategorizedOnly,
     limit: 36,
     ...extra,
@@ -161,7 +179,8 @@ export function isLensActive(lens: StreamLens): boolean {
       lens.hasImage ||
       lens.hasCode ||
       lens.hasLink ||
-      lens.uncategorizedOnly,
+      lens.uncategorizedOnly ||
+      lens.noteKind !== null,
   );
 }
 
@@ -181,7 +200,11 @@ function cardMatchesViewAndSimpleLens(
     if (!isTrashed) return false;
   } else {
     if (isTrashed) return false;
-    if (view.kind === "topic" && !card.note.topics.includes(view.topic)) {
+    const viewTopics = getViewTopics(view);
+    if (
+      viewTopics.length > 0 &&
+      !viewTopics.every((tp) => card.note.topics.includes(tp))
+    ) {
       return false;
     }
   }
@@ -192,6 +215,11 @@ function cardMatchesViewAndSimpleLens(
   if (lens.hasImage && !card.note.has_image) return false;
   if (lens.hasCode && !card.note.has_code) return false;
   if (lens.hasLink && !card.note.has_link) return false;
+  if (lens.noteKind) {
+    const effectiveKind: NoteKind =
+      card.note.note_kind ?? (card.note.has_audio ? "meeting" : "note");
+    if (effectiveKind !== lens.noteKind) return false;
+  }
   return true;
 }
 
@@ -260,6 +288,15 @@ interface MoteStoreState {
   taxonomy: TaxonomyOverview | null;
   trashCount: number;
 
+  // 全部瀑布流动态全景台状态
+  explorerData: StreamExplorerData | null;
+  explorerLoading: boolean;
+  explorerQuery: string;
+  explorerSelectedTopics: string[];
+  explorerIncludeArchived: boolean;
+  explorerSince: string | null;
+  explorerUntil: string | null;
+
   // 多流视图（模式 A：流 = 主题切片，全部流永远汇总）
   view: SidebarView;
   lens: StreamLens;
@@ -310,11 +347,23 @@ interface MoteStoreState {
   // 兼容弹窗/设置状态
   lensOpen: boolean;
   quickSearchOpen: boolean;
+  quickSearchInitialTopics: string[] | null;
   settingsOpen: boolean;
   settingsInitialTab: SettingsTabId;
   organizingNoteId: string | null;
-  reclustering: boolean;
-  reclusterProgress: ReclusterProgress | null;
+  // 老文件分类体检与变更账单状态
+  auditModalOpen: boolean;
+  auditing: boolean;
+  auditProgress: ClassificationAuditProgress | null;
+  auditReport: ClassificationAuditReport | null;
+  auditApplying: boolean;
+  auditError: string | null;
+  auditApplyError: string | null;
+  lastAppliedAuditUndo: {
+    auditId: string;
+    updatedNotes: number;
+    mergedStreams: number;
+  } | null;
 
   // 离线语音录制（ASR）与会议纪要模板状态
   asrModelStatus: AsrModelStatus | null;
@@ -347,9 +396,27 @@ interface MoteStoreState {
   refreshRecentNotes: () => Promise<void>;
   loadMoreRecentNotes: () => Promise<void>;
   patchStreamCardsByIds: (ids: string[]) => Promise<void>;
-  setView: (view: SidebarView, lensPatch?: Partial<StreamLens>) => Promise<void>;
+  setView: (
+    view: SidebarView,
+    lensPatch?: Partial<StreamLens>,
+  ) => Promise<void>;
   setLens: (patch: Partial<StreamLens>) => Promise<void>;
   clearLens: () => Promise<void>;
+  refreshExplorer: (override?: {
+    query?: string;
+    selectedTopics?: string[];
+    includeArchived?: boolean;
+    since?: string | null;
+    until?: string | null;
+  }) => Promise<void>;
+  setExplorerQuery: (q: string) => void;
+  toggleExplorerTopic: (topic: string) => void;
+  selectExplorerTopics: (topics: string[]) => void;
+  setExplorerTimeRange: (since: string | null, until: string | null) => void;
+  toggleExplorerIncludeArchived: () => void;
+  enterStreamFromExplorer: (topics: string[], query: string) => Promise<void>;
+  updateExplorerNoteTopics: (noteId: string, nextTopics: string[]) => Promise<void>;
+  togglePinStream: (name: string) => Promise<void>;
   setLensOpen: (open: boolean) => void;
   setDensity: (density: StreamDensity) => void;
   setSidebarOpen: (open: boolean) => void;
@@ -376,6 +443,7 @@ interface MoteStoreState {
       topics?: string[] | null;
       lockTopics?: boolean;
       fromDraftSessionId?: string;
+      skipAutoOrganize?: boolean;
     },
   ) => Promise<Note>;
   selectNote: (
@@ -411,9 +479,17 @@ interface MoteStoreState {
   mergeCards: (targetId: string, sourceId: string) => Promise<void>;
   splitCard: (id: string, firstBody: string, secondBody: string) => Promise<void>;
 
-  // AI 整理与无损重洗
-  triggerAiOrganize: (noteId: string) => Promise<void>;
-  triggerRecluster: (mappings?: ReclusterMapping[]) => Promise<void>;
+  // AI 整理与分类体检
+  triggerAiOrganize: (noteId: string, opts?: { silent?: boolean }) => Promise<void>;
+  startClassificationAudit: () => Promise<void>;
+  closeClassificationAuditModal: () => void;
+  clearAuditApplyError: () => void;
+  applyClassificationAudit: (
+    selectedChanges: ApplyAuditNoteChange[],
+    selectedMerges: StreamMergeProposal[],
+  ) => Promise<boolean>;
+  undoLastClassificationAudit: () => Promise<void>;
+  dismissAuditUndoToast: () => void;
 
   // 回收站
   trashNoteById: (id: string) => Promise<void>;
@@ -429,7 +505,7 @@ interface MoteStoreState {
   emptyTrashAll: () => Promise<void>;
 
   // 配置与主题
-  setQuickSearchOpen: (open: boolean) => void;
+  setQuickSearchOpen: (open: boolean, initialTopics?: string[] | null) => void;
   openSettings: (tab?: SettingsTabId) => void;
   setSettingsTab: (tab: SettingsTabId) => void;
   closeSettings: () => void;
@@ -502,6 +578,8 @@ let configSaveChain: Promise<unknown> = Promise.resolve();
 
 // 全链路异步竞态版本号：任何视图/筛选/锚点切换递增 streamEpoch，过期 IPC 返回一律丢弃
 let streamEpoch = 0;
+let explorerEpoch = 0;
+let explorerQueryTimer: ReturnType<typeof setTimeout> | null = null;
 let recentEpoch = 0;
 let focusModalEpoch = 0;
 let noticeSeq = 0;
@@ -522,6 +600,101 @@ function waitMs(ms: number): Promise<void> {
 // 按 noteId 串行化保存队列，根治快速连续输入触发的自版本冲突
 const saveChainByNote = new Map<string, Promise<void>>();
 const pendingDraftByNote = new Map<string, { body: string; title?: string | null }>();
+const autoOrganizeTimerByNote = new Map<string, ReturnType<typeof setTimeout>>();
+const autoOrganizedSnapByNote = new Map<
+  string,
+  { title: string; bodyLen: number; head: string; sig: string }
+>();
+const inFlightAiOrganizeIds = new Set<string>();
+const pendingReorganizeIds = new Set<string>();
+
+const AUTO_AI_ORGANIZE_DEBOUNCE_MS = 2500;
+
+function clearAutoOrganizeTimerForNote(noteId: string) {
+  const prev = autoOrganizeTimerByNote.get(noteId);
+  if (prev) {
+    clearTimeout(prev);
+    autoOrganizeTimerByNote.delete(noteId);
+  }
+}
+
+function clearAutoOrganizeStateForNote(noteId: string) {
+  clearAutoOrganizeTimerForNote(noteId);
+  autoOrganizedSnapByNote.delete(noteId);
+  pendingReorganizeIds.delete(noteId);
+}
+
+function clearAllAutoOrganizeState() {
+  for (const timer of autoOrganizeTimerByNote.values()) {
+    clearTimeout(timer);
+  }
+  autoOrganizeTimerByNote.clear();
+  autoOrganizedSnapByNote.clear();
+  pendingReorganizeIds.clear();
+}
+
+function buildAutoOrganizeSnap(title: string, body: string) {
+  const cleanTitle = title.trim();
+  const cleanBody = body.trim();
+  const head = cleanBody.slice(0, 64);
+  const sig = `${cleanTitle}|${cleanBody.length}|${head}|${cleanBody.slice(-64)}`;
+  return { title: cleanTitle, bodyLen: cleanBody.length, head, sig };
+}
+
+function shouldScheduleAutoOrganize(
+  meta: Note["meta"],
+  body: string,
+  hasLlm: boolean,
+  shortFallbackMode?: string,
+): boolean {
+  const effectiveTitle = meta.title_source === "user" ? meta.title.trim() : "";
+  const cleanBody = body.trim();
+  const totalLen = effectiveTitle.length + cleanBody.length;
+  const allowQuickNotes = shortFallbackMode !== "uncategorized";
+
+  // 极短纯文本随手记（2~11 字、未锁定、尚未归流、无录音）：允许触发后端本地快速归入「随手记」（零 LLM Token）
+  if (totalLen < 12) {
+    if (
+      totalLen >= 2 &&
+      !meta.topics_locked &&
+      meta.topics.length === 0 &&
+      !meta.has_audio &&
+      allowQuickNotes
+    ) {
+      const snap = buildAutoOrganizeSnap(effectiveTitle, cleanBody);
+      const prev = autoOrganizedSnapByNote.get(meta.id);
+      return !prev || prev.sig !== snap.sig;
+    }
+    return false;
+  }
+
+  const snap = buildAutoOrganizeSnap(effectiveTitle, cleanBody);
+  const prev = autoOrganizedSnapByNote.get(meta.id);
+  if (prev && prev.sig === snap.sig) return false;
+
+  // 未配置云端 LLM 时，允许未锁定且未归流（或仍滞留「随手记」等待扩写升级）的笔记走后端确定性关键词规则与本地原型归类
+  if (!hasLlm) {
+    const canLocalClassify =
+      !meta.topics_locked &&
+      (meta.topics.length === 0 ||
+        (meta.topics.length === 1 && meta.topics[0] === "随手记"));
+    if (!canLocalClassify) return false;
+    if (!prev) return true;
+    if (prev.title.length + prev.bodyLen < 12 && totalLen >= 12) return true;
+    return Math.abs(snap.bodyLen - prev.bodyLen) >= 12 || prev.title !== snap.title;
+  }
+
+  // 注意：流内新建笔记虽然 topics_locked=true（保护主瀑布流不动），
+  // 但依然允许后台 LLM 补全精炼标题、一句话摘要与检索 tags（后端严格尊重 topics_locked 不改流）。
+  if (!prev) return true;
+  // 从 <12 字随手记扩写跨越到 ≥12 字时，必须触发一次云端精准归类升级
+  if (prev.title.length + prev.bodyLen < 12 && totalLen >= 12) return true;
+  if (prev.title !== snap.title && snap.title.length >= 2) return true;
+  if (prev.head !== snap.head && cleanBody.length >= 16) return true;
+  const deltaLen = Math.abs(snap.bodyLen - prev.bodyLen);
+  if (deltaLen >= 25) return true;
+  return !meta.topics_locked && meta.topics.length === 0 && deltaLen >= 12;
+}
 
 export function applyThemeToDocument(theme?: ThemePreference) {
   const pref = theme ?? "system";
@@ -615,9 +788,26 @@ if (viteHot) {
   viteHot.dispose(() => {
     for (const unsub of voiceEventUnsubscribers) unsub();
     voiceEventUnsubscribers = [];
+    clearAllAutoOrganizeState();
     if (autoUpdateTimer) {
       clearTimeout(autoUpdateTimer);
       autoUpdateTimer = null;
+    }
+    if (explorerQueryTimer) {
+      clearTimeout(explorerQueryTimer);
+      explorerQueryTimer = null;
+    }
+    if (undoTimer) {
+      clearTimeout(undoTimer);
+      undoTimer = null;
+    }
+    if (noticeTimer) {
+      clearTimeout(noticeTimer);
+      noticeTimer = null;
+    }
+    if (highlightTimer) {
+      clearTimeout(highlightTimer);
+      highlightTimer = null;
     }
   });
 }
@@ -631,6 +821,14 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
   config: null,
   taxonomy: null,
   trashCount: 0,
+
+  explorerData: null,
+  explorerLoading: false,
+  explorerQuery: "",
+  explorerSelectedTopics: [],
+  explorerIncludeArchived: false,
+  explorerSince: null,
+  explorerUntil: null,
 
   view: { kind: "all" },
   lens: { ...EMPTY_LENS },
@@ -676,11 +874,18 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
 
   lensOpen: false,
   quickSearchOpen: false,
+  quickSearchInitialTopics: null,
   settingsOpen: false,
   settingsInitialTab: "general",
   organizingNoteId: null,
-  reclustering: false,
-  reclusterProgress: null,
+  auditModalOpen: false,
+  auditing: false,
+  auditProgress: null,
+  auditReport: null,
+  auditApplying: false,
+  auditError: null,
+  auditApplyError: null,
+  lastAppliedAuditUndo: null,
 
   asrModelStatus: null,
   asrPresetsSnapshot: null,
@@ -736,9 +941,12 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
             },
           });
         }),
-        subscribeEvent<ReclusterProgress>("recluster-progress", (payload) => {
-          set({ reclusterProgress: payload });
-        }),
+        subscribeEvent<ClassificationAuditProgress>(
+          "classification-audit-progress",
+          (payload) => {
+            set({ auditProgress: payload });
+          },
+        ),
         subscribeEvent<RecordingSegmentEvent>(
           "recording-segment",
           (payload) => {
@@ -750,7 +958,9 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
           },
         ),
         subscribeEvent<RecordingErrorEvent>("recording-error", (payload) => {
-          get().showNotice(payload.message || "录制过程发生异常");
+          get().showNotice(
+            payload.message || translate("toast.recordingErrorFallback"),
+          );
         }),
         subscribeEvent<MeetingSummaryDeltaEvent>(
           "meeting-summary-delta",
@@ -1027,6 +1237,9 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
         };
       });
       void get().refreshRecentNotes();
+      if (get().view.kind === "explorer") {
+        void get().refreshExplorer();
+      }
     } catch {
       // 后台刷新偶发失败静默忽略
     }
@@ -1216,6 +1429,9 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
           .catch(() => {});
       }
       void get().refreshRecentNotes();
+      if (get().view.kind === "explorer") {
+        void get().refreshExplorer();
+      }
     } catch {
       if (epoch === streamEpoch) {
         await get().refreshAll(true);
@@ -1225,6 +1441,24 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
 
   async setView(view, lensPatch) {
     const epoch = ++streamEpoch;
+    if (view.kind === "explorer") {
+      set({
+        view,
+        loading: false,
+        loadingMore: false,
+        loadingNewer: false,
+        settingsOpen: false,
+        editingCardId: null,
+        mergeSourceId: null,
+        trashSelectMode: false,
+        selectedTrashIds: {},
+        selectedTrashCount: 0,
+        lastSelectedTrashId: null,
+      });
+      await get().refreshExplorer();
+      return;
+    }
+
     const baseLens =
       view.kind === "trash"
         ? { ...EMPTY_LENS }
@@ -1320,6 +1554,151 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
   async clearLens() {
     await get().setLens({ ...EMPTY_LENS });
     set({ lensOpen: false });
+  },
+
+  async refreshExplorer(override) {
+    const reqEpoch = ++explorerEpoch;
+    const state = get();
+    const query = override?.query !== undefined ? override.query : state.explorerQuery;
+    const selectedTopics =
+      override?.selectedTopics !== undefined
+        ? normalizeTopicList(override.selectedTopics)
+        : state.explorerSelectedTopics;
+    const includeArchived =
+      override?.includeArchived !== undefined
+        ? override.includeArchived
+        : state.explorerIncludeArchived;
+    const since =
+      override && "since" in override ? (override.since ?? null) : state.explorerSince;
+    const until =
+      override && "until" in override ? (override.until ?? null) : state.explorerUntil;
+
+    set({ explorerLoading: true });
+    try {
+      const data = await moteApi.getStreamExplorer({
+        query: query.trim() || null,
+        selectedTopics: selectedTopics.length > 0 ? selectedTopics : null,
+        includeArchived,
+        since: since?.trim() || null,
+        until: until?.trim() || null,
+      });
+      if (reqEpoch !== explorerEpoch) return;
+      set({ explorerData: data, explorerLoading: false });
+    } catch {
+      if (reqEpoch === explorerEpoch) {
+        set({ explorerLoading: false });
+      }
+    }
+  },
+
+  setExplorerQuery(q) {
+    set({ explorerQuery: q });
+    if (explorerQueryTimer) {
+      clearTimeout(explorerQueryTimer);
+      explorerQueryTimer = null;
+    }
+    if (!q.trim()) {
+      void get().refreshExplorer({ query: q });
+      return;
+    }
+    explorerQueryTimer = setTimeout(() => {
+      explorerQueryTimer = null;
+      void get().refreshExplorer({ query: q });
+    }, 120);
+  },
+
+  toggleExplorerTopic(topic) {
+    const cleaned = topic.trim();
+    if (!cleaned) return;
+    if (explorerQueryTimer) {
+      clearTimeout(explorerQueryTimer);
+      explorerQueryTimer = null;
+    }
+    // 单流极简原则：点击已选星点则取消，点击其他星点则直接切换为该单个瀑布流
+    const prev = get().explorerSelectedTopics;
+    const next = prev.includes(cleaned) ? [] : [cleaned];
+    set({ explorerSelectedTopics: next });
+    void get().refreshExplorer({ selectedTopics: next });
+  },
+
+  selectExplorerTopics(topics) {
+    if (explorerQueryTimer) {
+      clearTimeout(explorerQueryTimer);
+      explorerQueryTimer = null;
+    }
+    const cleaned = normalizeTopicList(topics).slice(0, 1);
+    set({ explorerSelectedTopics: cleaned });
+    void get().refreshExplorer({ selectedTopics: cleaned });
+  },
+
+  setExplorerTimeRange(since, until) {
+    if (explorerQueryTimer) {
+      clearTimeout(explorerQueryTimer);
+      explorerQueryTimer = null;
+    }
+    const nextSince = since?.trim() || null;
+    const nextUntil = until?.trim() || null;
+    set({ explorerSince: nextSince, explorerUntil: nextUntil });
+    void get().refreshExplorer({ since: nextSince, until: nextUntil });
+  },
+
+  toggleExplorerIncludeArchived() {
+    if (explorerQueryTimer) {
+      clearTimeout(explorerQueryTimer);
+      explorerQueryTimer = null;
+    }
+    const next = !get().explorerIncludeArchived;
+    set({ explorerIncludeArchived: next });
+    void get().refreshExplorer({ includeArchived: next });
+  },
+
+  async enterStreamFromExplorer(topics, query) {
+    const cleanedTopics = normalizeTopicList(topics).slice(0, 1);
+    const trimmedQuery = query.trim();
+    const targetView = makeTopicView(cleanedTopics);
+    await get().setView(targetView, {
+      ...EMPTY_LENS,
+      query: trimmedQuery,
+    });
+    if (trimmedQuery) {
+      set({ lensOpen: true });
+    }
+  },
+
+  async updateExplorerNoteTopics(noteId, nextTopics) {
+    const cleaned = normalizeTopicList(nextTopics).slice(0, 1);
+    await get().updateCardMeta(noteId, {
+      topics: cleaned,
+      // 删光错分类时自动解锁，绝不把笔记永久锁死为未分类
+      lockTopics: cleaned.length > 0,
+      forceOverrideLocked: true,
+    });
+  },
+
+  async togglePinStream(name) {
+    const cleaned = name.trim();
+    if (!cleaned) return;
+    try {
+      const prev = get().config?.pinned_streams ?? [];
+      const exists = prev.includes(cleaned);
+      const nextList = exists
+        ? prev.filter((s) => s !== cleaned)
+        : [...prev, cleaned];
+      const nextCfg = await moteApi.updatePinnedStreams(nextList);
+      set({ config: nextCfg });
+      if (get().view.kind === "explorer") {
+        void get().refreshExplorer();
+      }
+      get().showNotice(
+        exists
+          ? translate("toast.unpinnedStream", { name: cleaned })
+          : translate("toast.pinnedStream", { name: cleaned }),
+      );
+    } catch (err) {
+      get().showNotice(
+        err instanceof Error ? err.message : translate("toast.updateTopicsFailed"),
+      );
+    }
   },
 
   setLensOpen(open) {
@@ -1594,7 +1973,13 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       const nextCfg = await moteApi.updatePinnedStreams(nextList);
       set({ config: nextCfg });
       const currentView = get().view;
-      if (currentView.kind === "topic" && currentView.topic === name) {
+      if (currentView.kind === "explorer") {
+        void get().refreshExplorer();
+      } else if (
+        currentView.kind === "topic" &&
+        getViewTopics(currentView).length === 1 &&
+        currentView.topic === name
+      ) {
         await get().setView({ kind: "all" });
       }
       get().showNotice(translate("toast.unpinnedStream", { name }));
@@ -1613,9 +1998,16 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       const res = await moteApi.deleteStream(cleaned);
       set({ config: res.config });
       const currentView = get().view;
-      if (currentView.kind === "topic" && currentView.topic === cleaned) {
-        // 切回全部流已重新拉取 stream + months，只需顺带刷新 taxonomy，无需重复全量 refreshAll
-        await get().setView({ kind: "all" });
+      const curTopics = getViewTopics(currentView);
+      if (currentView.kind === "explorer") {
+        const nextSel = get().explorerSelectedTopics.filter((t) => t !== cleaned);
+        set({ explorerSelectedTopics: nextSel });
+        void moteApi.listTaxonomy().then((taxonomy) => set({ taxonomy })).catch(() => {});
+        await get().refreshExplorer({ selectedTopics: nextSel });
+        void get().refreshRecentNotes();
+      } else if (curTopics.includes(cleaned)) {
+        const remaining = curTopics.filter((t) => t !== cleaned);
+        await get().setView(makeTopicView(remaining));
         void moteApi.listTaxonomy().then((taxonomy) => set({ taxonomy })).catch(() => {});
         void get().refreshRecentNotes();
       } else {
@@ -1645,8 +2037,18 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       const res = await moteApi.renameStream(from, to);
       set({ config: res.config });
       const currentView = get().view;
-      if (currentView.kind === "topic" && currentView.topic === from) {
-        await get().setView({ kind: "topic", topic: to });
+      const curTopics = getViewTopics(currentView);
+      if (currentView.kind === "explorer") {
+        const nextSel = normalizeTopicList(
+          get().explorerSelectedTopics.map((t) => (t === from ? to : t)),
+        );
+        set({ explorerSelectedTopics: nextSel });
+        void moteApi.listTaxonomy().then((taxonomy) => set({ taxonomy })).catch(() => {});
+        await get().refreshExplorer({ selectedTopics: nextSel });
+        void get().refreshRecentNotes();
+      } else if (curTopics.includes(from)) {
+        const replaced = normalizeTopicList(curTopics.map((t) => (t === from ? to : t)));
+        await get().setView(makeTopicView(replaced));
         void moteApi.listTaxonomy().then((taxonomy) => set({ taxonomy })).catch(() => {});
         void get().refreshRecentNotes();
       } else {
@@ -1671,15 +2073,16 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
   async createNewNote(initialBody = "", opts) {
     markSelfMutation();
     const currentView = get().view;
+    const currentViewTopics = getViewTopics(currentView);
     const hasExplicitTopics = opts?.topics !== undefined;
     const targetTopics = hasExplicitTopics
       ? opts.topics
-      : currentView.kind === "topic"
-        ? [currentView.topic]
+      : currentViewTopics.length > 0
+        ? currentViewTopics
         : null;
     const lockTopics = hasExplicitTopics
       ? (opts?.lockTopics ?? Boolean(targetTopics && targetTopics.length > 0))
-      : Boolean(targetTopics);
+      : Boolean(targetTopics && targetTopics.length > 0);
     const created = await moteApi.createNote({
       body: initialBody,
       title: opts?.title ?? null,
@@ -1688,7 +2091,9 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     });
 
     const nextView: SidebarView =
-      currentView.kind === "trash" ? { kind: "all" } : currentView;
+      currentView.kind === "trash" || currentView.kind === "explorer"
+        ? { kind: "all" }
+        : currentView;
     const nextLens = isLensActive(get().lens) ? { ...EMPTY_LENS } : get().lens;
 
     const newCard: StreamCard = {
@@ -1723,11 +2128,17 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     };
 
     const inPlaceInsert =
+      currentView.kind !== "explorer" &&
       nextView.kind === currentView.kind &&
       !isLensActive(get().lens) &&
       !get().anchoredMode;
+    const matchesCurrentView = cardMatchesViewAndSimpleLens(
+      newCard,
+      currentView,
+      get().lens,
+    );
 
-    if (inPlaceInsert) {
+    if (inPlaceInsert && matchesCurrentView) {
       const epoch = streamEpoch;
       set((s) => ({
         cardsById: { ...s.cardsById, [created.meta.id]: newCard },
@@ -1748,12 +2159,21 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
         moteApi.listTimelineMonths(buildStreamParams(nextView, nextLens)),
       ])
         .then(([taxonomy, timelineMonths]) => {
-          set((s) => ({
+          set(() => ({
             taxonomy,
             ...(epoch === streamEpoch ? { timelineMonths } : {}),
-            ...(s ? {} : {}),
           }));
         })
+        .catch(() => {});
+    } else if (inPlaceInsert && !matchesCurrentView) {
+      // 新建笔记指定了与当前单流不同的瀑布流（如在流 A 中用 ⌘K 切到流 B 新建），绝不强塞入当前流
+      set((s) => ({
+        recentNotes: upsertRecentList(s.recentNotes, newCard.note),
+        ...resolveFocusPatch(s),
+      }));
+      void moteApi
+        .listTaxonomy()
+        .then((taxonomy) => set({ taxonomy }))
         .catch(() => {});
     } else {
       const epoch = ++streamEpoch;
@@ -1794,14 +2214,29 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       }
     }, 360);
 
-    const autoOrg = get().config?.auto_organize_enabled ?? true;
-    if (
-      autoOrg &&
-      !created.meta.topics_locked &&
-      created.meta.topics.length === 0 &&
-      created.body.trim().length >= 12
-    ) {
-      void get().triggerAiOrganize(created.meta.id);
+    const cfgCreate = get().config;
+    const autoOrg = cfgCreate?.auto_organize_enabled ?? true;
+    const hasLlm = hasLlmConfigured(cfgCreate);
+    const createdTextLen =
+      (created.meta.title_source === "user" ? created.meta.title.trim().length : 0) +
+      created.body.trim().length;
+    if (autoOrg && !opts?.skipAutoOrganize) {
+      if (createdTextLen >= 12) {
+        if (hasLlm) {
+          // 流内新建（topics_locked=true）也允许补全精炼标题、摘要与 tags，后端绝不改动已锁定的流
+          void get().triggerAiOrganize(created.meta.id, { silent: true });
+        } else if (!created.meta.topics_locked && created.meta.topics.length === 0) {
+          void get().triggerAiOrganize(created.meta.id, { silent: true });
+        }
+      } else if (
+        createdTextLen >= 2 &&
+        !created.meta.topics_locked &&
+        created.meta.topics.length === 0 &&
+        !created.meta.has_audio &&
+        cfgCreate?.short_note_fallback_mode !== "uncategorized"
+      ) {
+        void get().triggerAiOrganize(created.meta.id, { silent: true });
+      }
     }
 
     return created;
@@ -1837,9 +2272,10 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       }
       const topics = (noteMeta?.topics ?? []).filter((t) => Boolean(t.trim()));
       const curView = get().view;
+      const curViewTopics = getViewTopics(curView);
       const targetView: SidebarView =
         topics.length > 0
-          ? curView.kind === "topic" && topics.includes(curView.topic)
+          ? curViewTopics.length === 1 && topics.includes(curViewTopics[0])
             ? curView
             : { kind: "topic", topic: topics[0] }
           : { kind: "all" };
@@ -1847,8 +2283,8 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       const alreadyInTargetView =
         (targetView.kind === "all" && curView.kind === "all") ||
         (targetView.kind === "topic" &&
-          curView.kind === "topic" &&
-          curView.topic === targetView.topic);
+          curViewTopics.length === 1 &&
+          curViewTopics[0] === targetView.topic);
 
       if (alreadyInTargetView && Boolean(get().cardsById[id])) {
         get().touchCard(id);
@@ -1965,7 +2401,11 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     }
 
     // 1. 先在当前流直接查找；命中即用虚拟列表 scrollToIndex 定位
-    let found = Boolean(get().cardsById[id] && get().view.kind !== "trash");
+    let found = Boolean(
+      get().cardsById[id] &&
+        get().view.kind !== "trash" &&
+        get().view.kind !== "explorer",
+    );
     if (!found) {
       const epoch = ++streamEpoch;
       const createdAt = await moteApi.getNoteCreatedAt(id).catch(() => null);
@@ -2156,7 +2596,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
   openFocusDraft() {
     const epoch = ++focusModalEpoch;
     const currentView = get().view;
-    const initialTopics = currentView.kind === "topic" ? [currentView.topic] : [];
+    const initialTopics = getViewTopics(currentView);
     const sessionId = `draft-${epoch}`;
     set({
       focusModalNoteId: null,
@@ -2327,6 +2767,49 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
             recentNotes: upsertRecentList(s.recentNotes, summary),
           };
         });
+
+        // 开启自动整理时，停笔静默 2.5s 后在后台自动触发归类与特征提取（含无云端 LLM 时的本地/关键词规则归类）
+        const cfgNow = get().config;
+        const autoOrg = cfgNow?.auto_organize_enabled ?? true;
+        const hasLlmNow = hasLlmConfigured(cfgNow);
+        if (
+          autoOrg &&
+          shouldScheduleAutoOrganize(
+            updated.meta,
+            updated.body,
+            hasLlmNow,
+            cfgNow?.short_note_fallback_mode,
+          )
+        ) {
+          const scheduleRetryableOrganize = (delayMs: number, retriesLeft: number) => {
+            clearAutoOrganizeTimerForNote(id);
+            const timer = setTimeout(() => {
+              autoOrganizeTimerByNote.delete(id);
+              if (pendingDraftByNote.has(id) || saveChainByNote.has(id)) {
+                if (retriesLeft > 0) {
+                  scheduleRetryableOrganize(1200, retriesLeft - 1);
+                }
+                return;
+              }
+              const curCard = get().cardsById[id];
+              const curFocus =
+                get().focusModalNote?.meta.id === id ? get().focusModalNote : null;
+              const curMeta = curFocus?.meta ?? curCard?.note;
+              if (!curMeta || curMeta.deleted_at) return;
+              if (inFlightAiOrganizeIds.has(id)) {
+                // 前一次 LLM 请求仍在飞行，记录待补跑标记待结束后用最新正文重算，绝不吞掉扩写
+                pendingReorganizeIds.add(id);
+                return;
+              }
+              void get().triggerAiOrganize(id, { silent: true });
+            }, delayMs);
+            autoOrganizeTimerByNote.set(id, timer);
+          };
+          scheduleRetryableOrganize(AUTO_AI_ORGANIZE_DEBOUNCE_MS, 3);
+        } else {
+          // 笔记被删短到 <12 字或关闭自动整理时，立刻取消此前挂起的定时器防误触发
+          clearAutoOrganizeTimerForNote(id);
+        }
       } catch (err) {
         const msg =
           err instanceof Error ? err.message : translate("toast.saveConflict");
@@ -2351,19 +2834,18 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
   async updateCardMeta(id, patch) {
     try {
       markSelfMutation();
+      const hasTopicsPatch = patch.topics !== undefined;
       const updated = await moteApi.organizeNote({
         id,
         title: patch.title ?? null,
         topics: patch.topics ?? null,
         tags: patch.tags ?? null,
-        lockTopics: patch.lockTopics ?? null,
-        forceOverrideLocked: patch.forceOverrideLocked ?? true,
+        lockTopics: hasTopicsPatch ? (patch.lockTopics ?? true) : (patch.lockTopics ?? null),
+        forceOverrideLocked: hasTopicsPatch ? true : (patch.forceOverrideLocked ?? true),
       });
       const summary = noteToSummary(updated.meta);
-      const currentView = get().view;
-      const stillMatchesTopic =
-        currentView.kind !== "topic" ||
-        updated.meta.topics.includes(currentView.topic);
+      const epoch = streamEpoch;
+      let removedFromCurrentStream = false;
 
       set((s) => {
         const prev = s.cardsById[id];
@@ -2375,27 +2857,30 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
             recentNotes: nextRecent,
           };
         }
-        if (stillMatchesTopic) {
+        const nextCard: StreamCard = {
+          ...prev,
+          note: summary,
+          last_touched_at: updated.meta.updated_at,
+          patina_level: 0,
+        };
+        if (cardMatchesViewAndSimpleLens(nextCard, s.view, s.lens)) {
           return {
             cardsById: {
               ...s.cardsById,
-              [id]: {
-                ...prev,
-                note: summary,
-                last_touched_at: updated.meta.updated_at,
-                patina_level: 0,
-              },
+              [id]: nextCard,
             },
             focusModalNote:
               s.focusModalNote?.meta.id === id ? updated : s.focusModalNote,
             recentNotes: nextRecent,
           };
         }
+        removedFromCurrentStream = true;
         const nextById = { ...s.cardsById };
         delete nextById[id];
         return {
           cardsById: nextById,
           streamOrderIds: s.streamOrderIds.filter((x) => x !== id),
+          totalMatched: Math.max(0, s.totalMatched - 1),
           focusModalNote:
             s.focusModalNote?.meta.id === id ? updated : s.focusModalNote,
           recentNotes: nextRecent,
@@ -2403,6 +2888,18 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       });
       const taxonomy = await moteApi.listTaxonomy();
       set({ taxonomy });
+      if (removedFromCurrentStream && epoch === streamEpoch) {
+        const { view, lens } = get();
+        void moteApi
+          .listTimelineMonths(buildStreamParams(view, lens))
+          .then((timelineMonths) => {
+            if (epoch === streamEpoch) set({ timelineMonths });
+          })
+          .catch(() => {});
+      }
+      if (get().view.kind === "explorer") {
+        await get().refreshExplorer();
+      }
     } catch (err) {
       get().showNotice(
         err instanceof Error ? err.message : translate("toast.updateTopicsFailed"),
@@ -2451,6 +2948,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
         waitMs(deliverMs),
       ]);
       markSelfMutation(650);
+      clearAutoOrganizeStateForNote(sourceId);
       audioPlayer.stopIfNote(sourceId);
       const summary = noteToSummary(merged.meta);
       const mergedRecs = merged.meta.recordings ?? [];
@@ -2595,45 +3093,137 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     }
   },
 
-  async triggerAiOrganize(noteId) {
-    if (get().organizingNoteId) return;
+  async triggerAiOrganize(noteId, opts) {
+    const silent = Boolean(opts?.silent);
+    clearAutoOrganizeTimerForNote(noteId);
+    if (inFlightAiOrganizeIds.has(noteId)) {
+      if (silent) {
+        pendingReorganizeIds.add(noteId);
+      }
+      return;
+    }
+    if (!silent && get().organizingNoteId) return;
+
     const focusNote =
       get().focusModalNote?.meta.id === noteId ? get().focusModalNote : null;
     const card = get().cardsById[noteId];
     const before = focusNote?.meta ?? card?.note;
+    if (before?.deleted_at) return;
     const currentBody = focusNote?.body ?? card?.body ?? "";
     if (before) {
       const hasUserTitle = Boolean(
         before.title_source === "user" && before.title.trim(),
       );
       const hasBody = Boolean(currentBody.trim());
-      if (!hasUserTitle && !hasBody) {
-        get().showNotice(translate("toast.organizeEmpty"));
+      const hasAudio = Boolean(
+        before.has_audio || (get().noteRecordingsByNoteId[noteId]?.length ?? 0) > 0,
+      );
+      if (!hasUserTitle && !hasBody && !hasAudio) {
+        if (!silent) {
+          get().showNotice(translate("toast.organizeEmpty"));
+        }
         return;
       }
     }
     const prevTopics = before?.topics ?? [];
-    set({ organizingNoteId: noteId });
+    const requestTitle =
+      before && before.title_source === "user" ? before.title : "";
+    const requestSnap = before ? buildAutoOrganizeSnap(requestTitle, currentBody) : null;
+
+    pendingReorganizeIds.delete(noteId);
+    inFlightAiOrganizeIds.add(noteId);
+    if (!silent) {
+      set({ organizingNoteId: noteId });
+    }
+    let shouldRequeueAfter = false;
     try {
       markSelfMutation();
       const updated = await moteApi.aiOrganizeNote(noteId);
+      const effectiveTitle =
+        updated.meta.title_source === "user" ? updated.meta.title : "";
+      const returnedSnap = buildAutoOrganizeSnap(effectiveTitle, updated.body);
+      const bodyEditedDuringFlight =
+        pendingReorganizeIds.has(noteId) ||
+        pendingDraftByNote.has(noteId) ||
+        Boolean(requestSnap && requestSnap.sig !== returnedSnap.sig);
+      if (bodyEditedDuringFlight) {
+        // 飞行期间用户改写/扩写了正文：不拿新正文覆盖旧 snap，标记稍后用最新内容补跑一次
+        if (requestSnap) {
+          autoOrganizedSnapByNote.set(noteId, requestSnap);
+        }
+        shouldRequeueAfter = true;
+      } else {
+        autoOrganizedSnapByNote.set(noteId, returnedSnap);
+      }
+
       const summary = noteToSummary(updated.meta);
+      const epoch = streamEpoch;
+      let removedFromCurrentStream = false;
       set((s) => {
         const prev = s.cardsById[noteId];
-        return {
-          cardsById: prev
+        const keepLocalBody = pendingDraftByNote.has(noteId) || s.editingCardId === noteId;
+        const nextRecent = upsertRecentList(s.recentNotes, summary);
+        const nextFocus =
+          s.focusModalNote?.meta.id === noteId
             ? {
-                ...s.cardsById,
-                [noteId]: { ...prev, note: summary, body: updated.body },
+                ...s.focusModalNote,
+                meta: updated.meta,
+                body: pendingDraftByNote.has(noteId)
+                  ? s.focusModalNote.body
+                  : updated.body,
               }
-            : s.cardsById,
-          focusModalNote:
-            s.focusModalNote?.meta.id === noteId ? updated : s.focusModalNote,
-          recentNotes: upsertRecentList(s.recentNotes, summary),
+            : s.focusModalNote;
+        if (!prev) {
+          return {
+            focusModalNote: nextFocus,
+            recentNotes: nextRecent,
+          };
+        }
+        const nextCard: StreamCard = {
+          ...prev,
+          note: summary,
+          body: keepLocalBody ? prev.body : updated.body,
+        };
+        if (cardMatchesViewAndSimpleLens(nextCard, s.view, s.lens)) {
+          return {
+            cardsById: {
+              ...s.cardsById,
+              [noteId]: nextCard,
+            },
+            focusModalNote: nextFocus,
+            recentNotes: nextRecent,
+          };
+        }
+        // 单流改流或未归类透镜归流后不再匹配当前视图：移出当前流并同步扣减 totalMatched
+        removedFromCurrentStream = true;
+        const nextById = { ...s.cardsById };
+        delete nextById[noteId];
+        return {
+          cardsById: nextById,
+          streamOrderIds: s.streamOrderIds.filter((x) => x !== noteId),
+          totalMatched: Math.max(0, s.totalMatched - 1),
+          focusModalNote: nextFocus,
+          recentNotes: nextRecent,
         };
       });
       const taxonomy = await moteApi.listTaxonomy();
       set({ taxonomy });
+      if (removedFromCurrentStream && epoch === streamEpoch) {
+        const { view, lens } = get();
+        void moteApi
+          .listTimelineMonths(buildStreamParams(view, lens))
+          .then((timelineMonths) => {
+            if (epoch === streamEpoch) set({ timelineMonths });
+          })
+          .catch(() => {});
+      }
+      if (get().view.kind === "explorer") {
+        void get().refreshExplorer();
+      }
+
+      if (silent) {
+        return;
+      }
 
       const nextTopics = updated.meta.topics;
       const topicsChanged = nextTopics.join("|") !== prevTopics.join("|");
@@ -2643,9 +3233,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       const summaryChanged = Boolean(
         updated.meta.summary.trim() && updated.meta.summary !== (before?.summary ?? ""),
       );
-      const hasLlm = Boolean(
-        get().config?.llm_base_url?.trim() && get().config?.llm_model?.trim(),
-      );
+      const hasLlm = hasLlmConfigured(get().config);
 
       if (topicsChanged && nextTopics.length > 0) {
         const suffix = titleChanged ? ` · ${updated.meta.title}` : "";
@@ -2679,37 +3267,159 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
         get().showNotice(translate("toast.organizedDone"));
       }
     } catch (err) {
-      get().showNotice(
-        err instanceof Error ? err.message : translate("toast.organizeFailed"),
-      );
+      if (silent) {
+        console.warn("[Mote] auto AI organize skipped:", err);
+      } else {
+        get().showNotice(
+          err instanceof Error ? err.message : translate("toast.organizeFailed"),
+        );
+      }
     } finally {
-      set({ organizingNoteId: null });
+      inFlightAiOrganizeIds.delete(noteId);
+      const hadPending = pendingReorganizeIds.delete(noteId);
+      if (!silent && get().organizingNoteId === noteId) {
+        set({ organizingNoteId: null });
+      }
+      if (hadPending || shouldRequeueAfter) {
+        const cfgNow = get().config;
+        const autoOrg = cfgNow?.auto_organize_enabled ?? true;
+        if (autoOrg) {
+          clearAutoOrganizeTimerForNote(noteId);
+          const timer = setTimeout(() => {
+            autoOrganizeTimerByNote.delete(noteId);
+            if (pendingDraftByNote.has(noteId) || saveChainByNote.has(noteId)) return;
+            const latestFocus =
+              get().focusModalNote?.meta.id === noteId ? get().focusModalNote : null;
+            const latestCard = get().cardsById[noteId];
+            const latestMeta = latestFocus?.meta ?? latestCard?.note;
+            const latestBody = latestFocus?.body ?? latestCard?.body ?? "";
+            if (!latestMeta || latestMeta.deleted_at) return;
+            const latestCfg = get().config;
+            if (
+              (latestCfg?.auto_organize_enabled ?? true) &&
+              shouldScheduleAutoOrganize(
+                latestMeta,
+                latestBody,
+                hasLlmConfigured(latestCfg),
+                latestCfg?.short_note_fallback_mode,
+              )
+            ) {
+              void get().triggerAiOrganize(noteId, { silent: true });
+            }
+          }, 800);
+          autoOrganizeTimerByNote.set(noteId, timer);
+        }
+      }
     }
   },
 
-  async triggerRecluster(mappings = []) {
-    if (get().reclustering) return;
+  async startClassificationAudit() {
+    if (get().auditing) {
+      set({ auditModalOpen: true });
+      return;
+    }
     set({
-      reclustering: true,
-      reclusterProgress: { stage: "preparing", scanned: 0, updated: 0, total: 0 },
+      auditModalOpen: true,
+      auditing: true,
+      auditError: null,
+      auditApplyError: null,
+      auditReport: null,
+      auditProgress: {
+        stage: "scanning",
+        processed: 0,
+        total: 0,
+        message: translate("audit.stageScanning"),
+      },
     });
     try {
-      const report = await moteApi.reclusterTopics(mappings);
+      const report = await moteApi.auditClassification();
+      set({
+        auditing: false,
+        auditReport: report,
+        auditProgress: null,
+      });
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : translate("audit.failed");
+      set({
+        auditing: false,
+        auditError: msg,
+        auditProgress: null,
+      });
+    }
+  },
+
+  closeClassificationAuditModal() {
+    set({ auditModalOpen: false, auditApplyError: null });
+  },
+
+  clearAuditApplyError() {
+    set({ auditApplyError: null });
+  },
+
+  async applyClassificationAudit(selectedChanges, selectedMerges) {
+    const report = get().auditReport;
+    if (!report || get().auditApplying) return false;
+    set({ auditApplying: true, auditApplyError: null });
+    try {
+      markSelfMutation(1600);
+      const res = await moteApi.applyClassificationAudit({
+        auditId: report.audit_id,
+        changes: selectedChanges,
+        streamMerges: selectedMerges,
+      });
+      await get().refreshAll(true);
+      set({
+        auditApplying: false,
+        auditApplyError: null,
+        auditModalOpen: false,
+        auditReport: null,
+        lastAppliedAuditUndo: res.can_undo
+          ? {
+              auditId: res.audit_id,
+              updatedNotes: res.updated_notes,
+              mergedStreams: res.merged_streams,
+            }
+          : null,
+      });
+      if (!res.can_undo) {
+        get().showNotice(
+          translate("audit.appliedNotice", {
+            updated: res.updated_notes,
+            merged: res.merged_streams,
+          }),
+        );
+      }
+      return true;
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : translate("audit.applyFailed");
+      // 应用失败仅写入 auditApplyError，绝不覆盖 auditError，避免隐藏用户已勾选的完整账单
+      set({ auditApplying: false, auditApplyError: msg });
+      return false;
+    }
+  },
+
+  async undoLastClassificationAudit() {
+    const undo = get().lastAppliedAuditUndo;
+    if (!undo) return;
+    set({ lastAppliedAuditUndo: null });
+    try {
+      markSelfMutation(1200);
+      const res = await moteApi.undoClassificationAudit(undo.auditId);
       await get().refreshAll(true);
       get().showNotice(
-        translate("toast.reclusterDone", {
-          scanned: report.scanned_notes,
-          updated: report.updated_notes,
-          skipped: report.skipped_locked_notes,
-        }),
+        translate("audit.undoneNotice", { restored: res.restored_notes }),
       );
     } catch (err) {
       get().showNotice(
-        err instanceof Error ? err.message : translate("toast.reclusterFailed"),
+        err instanceof Error ? err.message : translate("audit.undoFailed"),
       );
-    } finally {
-      set({ reclustering: false, reclusterProgress: null });
     }
+  },
+
+  dismissAuditUndoToast() {
+    set({ lastAppliedAuditUndo: null });
   },
 
   async trashNoteById(id) {
@@ -2724,6 +3434,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     const title = target?.title || translate("common.untitled");
     try {
       markSelfMutation();
+      clearAutoOrganizeStateForNote(id);
       await moteApi.trashNote(id);
       audioPlayer.stopIfNote(id);
       set((s) => {
@@ -2765,6 +3476,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       const restored = await moteApi.restoreNote(id);
       const restoredSummary = noteToSummary(restored.meta);
       set((s) => {
+        const existed = id in s.cardsById;
         const nextById = { ...s.cardsById };
         delete nextById[id];
         const nextSelected = { ...s.selectedTrashIds };
@@ -2775,6 +3487,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
           streamOrderIds: s.streamOrderIds.filter((x) => x !== id),
           recentNotes: upsertRecentList(s.recentNotes, restoredSummary),
           trashCount: Math.max(0, s.trashCount - 1),
+          totalMatched: existed ? Math.max(0, s.totalMatched - 1) : s.totalMatched,
           selectedTrashIds: nextSelected,
           selectedTrashCount: wasSelected
             ? Math.max(0, s.selectedTrashCount - 1)
@@ -2800,9 +3513,11 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     }
     try {
       markSelfMutation();
+      clearAutoOrganizeStateForNote(id);
       await moteApi.purgeNote(id);
       audioPlayer.stopIfNote(id);
       set((s) => {
+        const existed = id in s.cardsById;
         const nextById = { ...s.cardsById };
         delete nextById[id];
         const nextSelected = { ...s.selectedTrashIds };
@@ -2813,6 +3528,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
           streamOrderIds: s.streamOrderIds.filter((x) => x !== id),
           recentNotes: removeRecentList(s.recentNotes, [id]),
           trashCount: Math.max(0, s.trashCount - 1),
+          totalMatched: existed ? Math.max(0, s.totalMatched - 1) : s.totalMatched,
           selectedTrashIds: nextSelected,
           selectedTrashCount: wasSelected
             ? Math.max(0, s.selectedTrashCount - 1)
@@ -2920,12 +3636,19 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       const count = await moteApi.restoreNotesBatch(ids);
       const idSet = new Set(ids);
       set((s) => {
+        let removedVisible = 0;
         const nextById = { ...s.cardsById };
-        for (const id of ids) delete nextById[id];
+        for (const id of ids) {
+          if (id in nextById) {
+            delete nextById[id];
+            removedVisible += 1;
+          }
+        }
         return {
           cardsById: nextById,
           streamOrderIds: s.streamOrderIds.filter((id) => !idSet.has(id)),
           trashCount: Math.max(0, s.trashCount - count),
+          totalMatched: Math.max(0, s.totalMatched - Math.max(removedVisible, count)),
           trashSelectMode: false,
           selectedTrashIds: {},
           selectedTrashCount: 0,
@@ -2965,16 +3688,24 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       const count = await moteApi.purgeNotesBatch(ids);
       const idSet = new Set(ids);
       for (const id of ids) {
+        clearAutoOrganizeStateForNote(id);
         audioPlayer.stopIfNote(id);
       }
       set((s) => {
+        let removedVisible = 0;
         const nextById = { ...s.cardsById };
-        for (const id of ids) delete nextById[id];
+        for (const id of ids) {
+          if (id in nextById) {
+            delete nextById[id];
+            removedVisible += 1;
+          }
+        }
         return {
           cardsById: nextById,
           streamOrderIds: s.streamOrderIds.filter((id) => !idSet.has(id)),
           recentNotes: removeRecentList(s.recentNotes, ids),
           trashCount: Math.max(0, s.trashCount - count),
+          totalMatched: Math.max(0, s.totalMatched - Math.max(removedVisible, count)),
           trashSelectMode: false,
           selectedTrashIds: {},
           selectedTrashCount: 0,
@@ -3004,31 +3735,39 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
   },
 
   async emptyTrashAll() {
+    if (get().activeRecording) {
+      get().showNotice(translate("toast.emptyTrashWhileRecording"));
+      return;
+    }
     try {
       markSelfMutation();
       const count = await moteApi.emptyTrash();
-      set({
-        cardsById: {},
-        streamOrderIds: [],
-        hasMore: false,
-        nextCursorCreatedAt: null,
-        nextCursorId: null,
-        hasNewer: false,
-        prevCursorCreatedAt: null,
-        prevCursorId: null,
-        anchoredMode: false,
-        totalMatched: 0,
-        timelineMonths: [],
+      set((s) => ({
+        ...(s.view.kind === "trash"
+          ? {
+              cardsById: {},
+              streamOrderIds: [],
+              hasMore: false,
+              nextCursorCreatedAt: null,
+              nextCursorId: null,
+              hasNewer: false,
+              prevCursorCreatedAt: null,
+              prevCursorId: null,
+              anchoredMode: false,
+              totalMatched: 0,
+              timelineMonths: [],
+              focusModalNoteId: null,
+              focusModalNote: null,
+              focusModalDraft: null,
+              focusModalSessionKey: null,
+            }
+          : {}),
         trashCount: 0,
         trashSelectMode: false,
         selectedTrashIds: {},
         selectedTrashCount: 0,
         lastSelectedTrashId: null,
-        focusModalNoteId: null,
-        focusModalNote: null,
-        focusModalDraft: null,
-        focusModalSessionKey: null,
-      });
+      }));
       get().showNotice(
         count > 0 ? translate("toast.emptiedTrash", { count }) : translate("toast.trashAlreadyEmpty"),
       );
@@ -3060,8 +3799,18 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     }
   },
 
-  setQuickSearchOpen(open) {
-    set({ quickSearchOpen: open });
+  setQuickSearchOpen(open, initialTopics) {
+    if (!open) {
+      set({ quickSearchOpen: false, quickSearchInitialTopics: null });
+      return;
+    }
+    set({
+      quickSearchOpen: true,
+      quickSearchInitialTopics:
+        Array.isArray(initialTopics)
+          ? normalizeTopicList(initialTopics).slice(0, 1)
+          : null,
+    });
   },
 
   openSettings(tab = "general") {
@@ -3077,34 +3826,43 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
   },
 
   async saveConfig(next) {
-    const prev = get().config;
-    const saved = await moteApi.saveConfig(next);
-    applyThemeToDocument(saved.theme);
-    set({ config: saved });
+    const run = configSaveChain
+      .catch(() => {})
+      .then(async () => {
+        const prev = get().config;
+        const saved = await moteApi.saveConfig(next);
+        applyThemeToDocument(saved.theme);
+        if (prev && prev.vault_path !== saved.vault_path) {
+          clearAllAutoOrganizeState();
+        }
+        set({ config: saved });
 
-    const needRefreshStream =
-      !prev ||
-      prev.vault_path !== saved.vault_path ||
-      prev.active_topic_days !== saved.active_topic_days ||
-      prev.embedding_preset !== saved.embedding_preset ||
-      prev.embedding_base_url !== saved.embedding_base_url ||
-      prev.embedding_api_key !== saved.embedding_api_key ||
-      prev.embedding_api_model !== saved.embedding_api_model;
+        const needRefreshStream =
+          !prev ||
+          prev.vault_path !== saved.vault_path ||
+          prev.active_topic_days !== saved.active_topic_days ||
+          prev.embedding_preset !== saved.embedding_preset ||
+          prev.embedding_base_url !== saved.embedding_base_url ||
+          prev.embedding_api_key !== saved.embedding_api_key ||
+          prev.embedding_api_model !== saved.embedding_api_model;
 
-    const needRefreshAsr =
-      !prev ||
-      prev.asr_preset !== saved.asr_preset ||
-      prev.hf_endpoint !== saved.hf_endpoint ||
-      prev.asr_api_base_url !== saved.asr_api_base_url ||
-      prev.asr_api_key !== saved.asr_api_key ||
-      prev.asr_api_model !== saved.asr_api_model;
+        const needRefreshAsr =
+          !prev ||
+          prev.asr_preset !== saved.asr_preset ||
+          prev.hf_endpoint !== saved.hf_endpoint ||
+          prev.asr_api_base_url !== saved.asr_api_base_url ||
+          prev.asr_api_key !== saved.asr_api_key ||
+          prev.asr_api_model !== saved.asr_api_model;
 
-    const jobs: Array<Promise<unknown>> = [];
-    if (needRefreshStream) jobs.push(get().refreshAll(true));
-    if (needRefreshAsr) jobs.push(get().refreshAsrPresetsSnapshot());
-    if (jobs.length > 0) {
-      await Promise.all(jobs);
-    }
+        const jobs: Array<Promise<unknown>> = [];
+        if (needRefreshStream) jobs.push(get().refreshAll(true));
+        if (needRefreshAsr) jobs.push(get().refreshAsrPresetsSnapshot());
+        if (jobs.length > 0) {
+          await Promise.all(jobs);
+        }
+      });
+    configSaveChain = run.catch(() => {});
+    return run;
   },
 
   async patchConfig(patch) {
@@ -3119,25 +3877,47 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
         if (patch.theme !== undefined) {
           applyThemeToDocument(patch.theme);
         }
-        await get().saveConfig(merged);
-        return get().config ?? merged;
+        const saved = await moteApi.saveConfig(merged);
+        applyThemeToDocument(saved.theme);
+        if (current.vault_path !== saved.vault_path) {
+          clearAllAutoOrganizeState();
+        }
+        set({ config: saved });
+
+        const needRefreshStream =
+          current.vault_path !== saved.vault_path ||
+          current.active_topic_days !== saved.active_topic_days ||
+          current.embedding_preset !== saved.embedding_preset ||
+          current.embedding_base_url !== saved.embedding_base_url ||
+          current.embedding_api_key !== saved.embedding_api_key ||
+          current.embedding_api_model !== saved.embedding_api_model;
+
+        const needRefreshAsr =
+          current.asr_preset !== saved.asr_preset ||
+          current.hf_endpoint !== saved.hf_endpoint ||
+          current.asr_api_base_url !== saved.asr_api_base_url ||
+          current.asr_api_key !== saved.asr_api_key ||
+          current.asr_api_model !== saved.asr_api_model;
+
+        const jobs: Array<Promise<unknown>> = [];
+        if (needRefreshStream) jobs.push(get().refreshAll(true));
+        if (needRefreshAsr) jobs.push(get().refreshAsrPresetsSnapshot());
+        if (jobs.length > 0) {
+          await Promise.all(jobs);
+        }
+        return saved;
       });
     configSaveChain = run.catch(() => {});
     return run;
   },
 
   async setThemePreference(theme) {
-    const current = get().config;
-    if (!current) {
-      applyThemeToDocument(theme);
-      return;
-    }
-    const next: GlobalConfig = { ...current, theme };
     applyThemeToDocument(theme);
-    set({ config: next });
+    const current = get().config;
+    if (!current) return;
+    set({ config: { ...current, theme } });
     try {
-      const saved = await moteApi.saveConfig(next);
-      set({ config: saved });
+      await get().patchConfig({ theme });
     } catch {
       // 忽略
     }
@@ -3378,6 +4158,20 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
         return { retranscribingByRecording: next };
       });
       get().showNotice(translate("voice.retranscribedDone"));
+      const cfgNow = get().config;
+      const autoOrg = cfgNow?.auto_organize_enabled ?? true;
+      const hasLlmNow = hasLlmConfigured(cfgNow);
+      const curNoteMeta =
+        (get().focusModalNote?.meta.id === noteId ? get().focusModalNote?.meta : null) ??
+        get().cardsById[noteId]?.note;
+      const canLocalOrganize =
+        !curNoteMeta ||
+        (!curNoteMeta.topics_locked &&
+          (curNoteMeta.topics.length === 0 ||
+            (curNoteMeta.topics.length === 1 && curNoteMeta.topics[0] === "随手记")));
+      if (autoOrg && res.segments.length > 0 && (hasLlmNow || canLocalOrganize)) {
+        void get().triggerAiOrganize(noteId, { silent: true });
+      }
       return res;
     } catch (err) {
       set((s) => {
@@ -3517,12 +4311,11 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       await get().selectNote(active.note_id, false);
       return null;
     }
-    const now = new Date();
-    const pad = (n: number) => String(n).padStart(2, "0");
-    const defaultTitle = `${translate("toast.meetingTitlePrefix")} ${now.getMonth() + 1}/${now.getDate()} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
+    // 不把默认时间占位符当 user title 写入（防止 title_source 锁死为 "user" 导致停录后 AI 无法生成会议标题，并避免空卡误触 LLM）
     const created = await get().createNewNote(opts?.initialBody ?? "", {
       openFocus: opts?.openFocus ?? false,
-      title: opts?.initialBody?.trim() ? null : defaultTitle,
+      title: null,
+      skipAutoOrganize: true,
     });
     await get().startRecordingForNote(created.meta.id, {
       captureMic: true,
@@ -3591,6 +4384,18 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
           ? translate("toast.recordingSavedWithSegs", { count: res.segments.length })
           : translate("toast.recordingSaved"),
       );
+      // 录音停止且转写完成后，开启自动归类时静默触发一次带逐字稿的智能整理
+      // （有云端 LLM 时全量补标题/摘要/tags/归流；无云端 LLM 时对未锁流/随手记笔记走本地关键词与原型归类）
+      const cfgNow = get().config;
+      const autoOrg = cfgNow?.auto_organize_enabled ?? true;
+      const hasLlmNow = hasLlmConfigured(cfgNow);
+      const canLocalOrganize =
+        !res.note.meta.topics_locked &&
+        (res.note.meta.topics.length === 0 ||
+          (res.note.meta.topics.length === 1 && res.note.meta.topics[0] === "随手记"));
+      if (autoOrg && res.segments.length > 0 && (hasLlmNow || canLocalOrganize)) {
+        void get().triggerAiOrganize(targetId, { silent: true });
+      }
     } catch (err) {
       set({ activeRecording: null });
       get().showNotice(err instanceof Error ? err.message : String(err));
@@ -3684,6 +4489,13 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
         get().templates.find((t) => t.id === templateId)?.name ??
         translate("voice.meetingSummaryFallback");
       get().showNotice(translate("toast.summaryDone", { name: tplName }));
+      // 会议纪要生成完成后，开启自动归类时静默触发一次精准整理（已锁定流保流不动，补全标题/摘要/tags）
+      const cfgNow = get().config;
+      const autoOrg = cfgNow?.auto_organize_enabled ?? true;
+      const hasLlmNow = hasLlmConfigured(cfgNow);
+      if (autoOrg && hasLlmNow) {
+        void get().triggerAiOrganize(noteId, { silent: true });
+      }
       return updated;
     } catch (err) {
       set({ generatingSummary: null });

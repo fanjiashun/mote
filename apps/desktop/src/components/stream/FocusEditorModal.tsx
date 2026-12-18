@@ -254,15 +254,18 @@ export function FocusEditorModal() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionKey]);
 
-  // 组件卸载兜底：清理残留定时器并刷盘
+  const flushDraftSnapshotRef = useRef(flushDraftSnapshot);
+  flushDraftSnapshotRef.current = flushDraftSnapshot;
+
+  // 组件卸载兜底：清理残留定时器并刷盘（使用 ref + 空依赖，避免切换语言等导致误清空草稿）
   useEffect(() => {
     return () => {
       if (draftRef.current) {
-        void flushDraftSnapshot(draftRef.current);
+        void flushDraftSnapshotRef.current(draftRef.current);
         draftRef.current = null;
       }
     };
-  }, [flushDraftSnapshot]);
+  }, []);
 
   // 外部（如卡片内联改标题、AI 归类或合并）更新标题后，若当前未编辑则同步最新标题
   useEffect(() => {
@@ -445,18 +448,17 @@ export function FocusEditorModal() {
 
   const handleToggleTopic = async (topicName: string) => {
     const exists = currentTopics.includes(topicName);
-    const next = exists
-      ? currentTopics.filter((x) => x !== topicName)
-      : [...currentTopics, topicName];
-    await applyDraftOrNoteTopics(next, true);
+    // 单流极简原则：点击已选流则取消归属并解锁，点击未选流则直接切换为唯一主瀑布流
+    const next = exists ? [] : [topicName];
+    await applyDraftOrNoteTopics(next, next.length > 0);
   };
 
   const handleAddTopic = async () => {
-    const cleaned = newTopic.trim();
+    const cleaned = newTopic.trim().replace(/^#+/, "").trim();
     if (!cleaned) return;
     setNewTopic("");
-    if (!currentTopics.includes(cleaned)) {
-      await applyDraftOrNoteTopics([...currentTopics, cleaned], true);
+    if (currentTopics[0] !== cleaned || currentTopics.length !== 1) {
+      await applyDraftOrNoteTopics([cleaned], true);
     }
   };
 
@@ -487,7 +489,8 @@ export function FocusEditorModal() {
   const handleAiOrganize = async () => {
     const hasTitle = Boolean(titleDraft.trim());
     const hasBody = Boolean((draftRef.current?.body ?? note?.body ?? "").trim());
-    if (!hasTitle && !hasBody) {
+    const hasAudio = Boolean(note?.meta.has_audio || (note?.meta.recordings?.length ?? 0) > 0);
+    if (!hasTitle && !hasBody && !hasAudio) {
       showNotice(t("toast.organizeEmpty"));
       return;
     }

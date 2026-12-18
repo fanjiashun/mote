@@ -6,10 +6,11 @@ import {
   Pencil,
   Trash2,
   Settings,
-  PanelLeftClose,
-  ChevronRight,
+  PanelLeft,
   ChevronUp,
   Hash,
+  Compass,
+  Search,
 } from "lucide-react";
 import {
   EMPTY_LENS,
@@ -26,6 +27,7 @@ import { SidebarRecentSection } from "@/components/layout/SidebarRecentSection";
 import { SETTINGS_NAV_ITEMS } from "@/components/settings/SettingsShared";
 import { useI18n } from "@/i18n";
 import { isImeComposing } from "@/lib/ime";
+import { getViewTopics } from "@/types/mote";
 
 interface TopicRowItem {
   name: string;
@@ -62,6 +64,7 @@ export function Sidebar() {
   const deleteStream = useMoteStore((s) => s.deleteStream);
   const renameStream = useMoteStore((s) => s.renameStream);
   const focusComposer = useMoteStore((s) => s.focusComposer);
+  const setQuickSearchOpen = useMoteStore((s) => s.setQuickSearchOpen);
   const settingsOpen = useMoteStore((s) => s.settingsOpen);
   const settingsTab = useMoteStore((s) => s.settingsInitialTab);
   const openSettings = useMoteStore((s) => s.openSettings);
@@ -76,7 +79,6 @@ export function Sidebar() {
   const [renamingStream, setRenamingStream] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [confirmDeleteStream, setConfirmDeleteStream] = useState<string | null>(null);
-  const [archivedExpanded, setArchivedExpanded] = useState(false);
   const [recentSectionOpen, setRecentSectionOpen] = useState<boolean>(readInitialRecentOpen);
   const [resizing, setResizing] = useState(false);
 
@@ -96,6 +98,9 @@ export function Sidebar() {
   const renameCommitGuardRef = useRef(false);
   const resizeCleanupRef = useRef<(() => void) | null>(null);
   const pinnedStreams = config?.pinned_streams ?? [];
+  // 侧边栏保持极简清爽：默认展示 8 个，合法上限 1..=20，完整清单由「全部瀑布流」全景台承载
+  const sidebarStreamLimit = Math.min(20, Math.max(1, config?.sidebar_stream_limit ?? 8));
+  const viewTopics = useMemo(() => getViewTopics(view), [view]);
 
   // 卸载时清理可能残留的拖拽监听并恢复 body 样式，防止窄屏切换导致鼠标卡死 col-resize
   useEffect(() => {
@@ -172,21 +177,28 @@ export function Sidebar() {
     window.addEventListener("pointercancel", onPointerUp);
   };
 
-  const { mainTopics, archivedTopics } = useMemo(() => {
+  const { mainTopics, totalStreamCount } = useMemo(() => {
     const countMap = new Map<string, number>();
     const archivedSet = new Set<string>();
+    const allNames = new Set<string>();
+
     for (const item of taxonomy?.active_topics ?? []) {
       countMap.set(item.name, item.note_count);
+      allNames.add(item.name);
     }
     for (const item of taxonomy?.archived_topics ?? []) {
       countMap.set(item.name, item.note_count);
       archivedSet.add(item.name);
+      allNames.add(item.name);
+    }
+    for (const name of pinnedStreams) {
+      allNames.add(name);
     }
 
     const main: TopicRowItem[] = [];
-    const archived: TopicRowItem[] = [];
     const seen = new Set<string>();
 
+    // 1. 置顶流优先展示
     for (const name of pinnedStreams) {
       if (seen.has(name)) continue;
       seen.add(name);
@@ -197,37 +209,52 @@ export function Sidebar() {
         archived: archivedSet.has(name),
       });
     }
-    for (const item of taxonomy?.active_topics ?? []) {
+
+    // 2. 非置顶活跃流展示规则（清晰 3 合 1）：
+    //    置顶流 + 手动/导入来源流（哪怕 1 篇也立即可见） + 成熟流（>= 2 篇）；
+    //    纯 AI 新建的 1 篇零散流暂不占侧边栏（在「全部瀑布流」和搜索中始终可见）
+    const activeAll = [...(taxonomy?.active_topics ?? [])];
+    const eligibleActive = activeAll
+      .filter((item) => item.has_manual_or_imported || item.note_count >= 2)
+      .sort((a, b) => {
+        const cmp = (b.last_updated ?? "").localeCompare(a.last_updated ?? "");
+        return cmp !== 0 ? cmp : b.note_count - a.note_count;
+      });
+    const fallbackSingleActive =
+      eligibleActive.length > 0
+        ? []
+        : activeAll
+            .filter((item) => !item.has_manual_or_imported && item.note_count < 2)
+            .sort((a, b) => (b.last_updated ?? "").localeCompare(a.last_updated ?? ""));
+    for (const item of [...eligibleActive, ...fallbackSingleActive]) {
       if (seen.has(item.name)) continue;
+      if (main.length >= sidebarStreamLimit) break;
       seen.add(item.name);
       main.push({
         name: item.name,
         count: item.note_count,
-        pinned: false,
-        archived: false,
-      });
-    }
-    for (const item of taxonomy?.archived_topics ?? []) {
-      if (seen.has(item.name)) continue;
-      seen.add(item.name);
-      archived.push({
-        name: item.name,
-        count: item.note_count,
-        pinned: false,
-        archived: true,
-      });
-    }
-    if (view.kind === "topic" && !seen.has(view.topic)) {
-      main.push({
-        name: view.topic,
-        count: 0,
         pinned: false,
         archived: false,
       });
     }
 
-    return { mainTopics: main, archivedTopics: archived };
-  }, [pinnedStreams, taxonomy, view]);
+    // 3. 若当前正在看某个未在列表中的单流，临时展示以保持定位可见
+    if (viewTopics.length === 1 && !seen.has(viewTopics[0])) {
+      const currentName = viewTopics[0];
+      seen.add(currentName);
+      main.push({
+        name: currentName,
+        count: countMap.get(currentName) ?? 0,
+        pinned: false,
+        archived: archivedSet.has(currentName),
+      });
+    }
+
+    return {
+      mainTopics: main,
+      totalStreamCount: allNames.size,
+    };
+  }, [pinnedStreams, sidebarStreamLimit, taxonomy, viewTopics]);
 
   const handleCreateStream = async () => {
     const trimmed = newStreamName.trim();
@@ -279,6 +306,16 @@ export function Sidebar() {
           requestAnimationFrame(() => focusComposer());
         },
       },
+      {
+        type: "item",
+        id: "search-in-topic",
+        label: t("ctx.searchInStream"),
+        icon: <Search className="h-3.5 w-3.5" />,
+        onSelect: () => {
+          setConfirmDeleteStream(null);
+          setQuickSearchOpen(true, [item.name]);
+        },
+      },
       { type: "separator", id: "sep-topic-1" },
       {
         type: "item",
@@ -312,6 +349,7 @@ export function Sidebar() {
 
   const lensActive = isLensActive(lens);
   const isAllClean = view.kind === "all" && !lensActive;
+  const isExplorerActive = !settingsOpen && view.kind === "explorer";
 
   return (
     <aside
@@ -328,220 +366,199 @@ export function Sidebar() {
           type="button"
           onClick={() => setSidebarOpen(false)}
           title={t("sidebar.collapse")}
+          aria-label={t("sidebar.collapse")}
           className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--mote-text-muted)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
         >
-          <PanelLeftClose className="h-4 w-4" strokeWidth={1.7} />
+          <PanelLeft className="h-4 w-4" strokeWidth={1.7} />
         </button>
       </div>
 
-      {/* 中间双分区导航：上半区（全部 + 瀑布流）与中间区（最近）各自独立滚动，互不挤压 */}
+      {/* 中间双分区导航：上半区（全部 + 精选瀑布流 + 全部瀑布流入口）与中间区（最近）各自独立滚动 */}
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
         <nav
           aria-label={t("sidebar.streams")}
-          className={`mote-scroll overflow-y-auto px-2 pb-2.5 pt-1 ${
-            recentSectionOpen ? "max-h-[45%] shrink-0" : "min-h-0 flex-1"
-          }`}
+          className="mote-scroll flex max-h-[62%] shrink-0 flex-col overflow-y-auto px-2 pb-2 pt-1"
         >
-        {/* 全部视图 */}
-        <button
-          type="button"
-          onClick={() => {
-            if (view.kind === "all") {
-              if (lensActive) {
-                void clearLens();
-              } else if (settingsOpen) {
-                closeSettings();
+          {/* 全部视图 */}
+          <button
+            type="button"
+            onClick={() => {
+              if (view.kind === "all") {
+                if (lensActive) {
+                  void clearLens();
+                } else if (settingsOpen) {
+                  closeSettings();
+                }
+              } else {
+                void setView({ kind: "all" }, { ...EMPTY_LENS });
               }
-            } else {
-              void setView({ kind: "all" }, { ...EMPTY_LENS });
-            }
-          }}
-          className={`flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-[13px] transition-colors ${
-            !settingsOpen && isAllClean
-              ? "bg-[var(--mote-active)] font-medium text-[var(--mote-accent)]"
-              : !settingsOpen && view.kind === "all"
-                ? "bg-[var(--mote-hover)] font-medium text-[var(--mote-text)]"
-                : "text-[var(--mote-text)] hover:bg-[var(--mote-hover)]"
-          }`}
-        >
-          <span className="flex items-center gap-2 truncate">
-            <Layers
-              className={`h-3.5 w-3.5 shrink-0 ${
-                !settingsOpen && isAllClean
-                  ? "text-[var(--mote-accent)]"
-                  : "text-[var(--mote-text-secondary)]"
-              }`}
-              strokeWidth={1.8}
-            />
-            <span className="truncate">{t("common.all")}</span>
-          </span>
-          {typeof taxonomy?.total_notes === "number" && (
-            <span
-              className={`text-[11.5px] tabular-nums ${
-                !settingsOpen && isAllClean
-                  ? "text-[var(--mote-accent)]/85"
-                  : "text-[var(--mote-text-muted)]"
-              }`}
-            >
-              {taxonomy.total_notes}
-            </span>
-          )}
-        </button>
-
-        {/* 瀑布流主题列表 */}
-        <div className="mt-3.5">
-          <div className="mb-1 flex items-center justify-between px-2">
-            <span className="text-[11px] font-medium tracking-wide text-[var(--mote-text-muted)]">
-              {t("sidebar.streams")}
-            </span>
-            <button
-              type="button"
-              onClick={() => {
-                setCreatingStream(true);
-                requestAnimationFrame(() => newInputRef.current?.focus());
-              }}
-              title={t("sidebar.newStream")}
-              className="flex h-5 w-5 items-center justify-center rounded-md text-[var(--mote-text-muted)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
-            >
-              <Plus className="h-3.5 w-3.5" strokeWidth={1.8} />
-            </button>
-          </div>
-
-          {creatingStream && (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                void handleCreateStream();
-              }}
-              className="mb-1 px-1"
-            >
-              <input
-                ref={newInputRef}
-                value={newStreamName}
-                onChange={(e) => setNewStreamName(e.target.value)}
-                onBlur={() => {
-                  if (!newStreamName.trim()) setCreatingStream(false);
-                }}
-                onKeyDown={(e) => {
-                  if (isImeComposing(e)) {
-                    if (e.key === "Enter") e.preventDefault();
-                    return;
-                  }
-                  if (e.key === "Escape") {
-                    setNewStreamName("");
-                    setCreatingStream(false);
-                  }
-                }}
-                placeholder={t("sidebar.newStreamPlaceholder")}
-                className="h-7 w-full rounded-lg border border-[var(--mote-accent)]/50 bg-[var(--mote-card-fresh)] px-2.5 text-[12px] text-[var(--mote-text)] outline-none placeholder:text-[var(--mote-text-muted)]"
+            }}
+            className={`flex h-8 w-full shrink-0 items-center justify-between rounded-lg px-2.5 text-[13px] transition-colors ${
+              !settingsOpen && isAllClean
+                ? "bg-[var(--mote-active)] font-medium text-[var(--mote-accent)]"
+                : !settingsOpen && view.kind === "all"
+                  ? "bg-[var(--mote-hover)] font-medium text-[var(--mote-text)]"
+                  : "text-[var(--mote-text)] hover:bg-[var(--mote-hover)]"
+            }`}
+          >
+            <span className="flex items-center gap-2 truncate">
+              <Layers
+                className={`h-3.5 w-3.5 shrink-0 ${
+                  !settingsOpen && isAllClean
+                    ? "text-[var(--mote-accent)]"
+                    : "text-[var(--mote-text-secondary)]"
+                }`}
+                strokeWidth={1.8}
               />
-            </form>
-          )}
+              <span className="truncate">{t("common.all")}</span>
+            </span>
+            {typeof taxonomy?.total_notes === "number" && (
+              <span
+                className={`text-[11.5px] tabular-nums ${
+                  !settingsOpen && isAllClean
+                    ? "text-[var(--mote-accent)]/85"
+                    : "text-[var(--mote-text-muted)]"
+                }`}
+              >
+                {taxonomy.total_notes}
+              </span>
+            )}
+          </button>
 
-          {mainTopics.length === 0 && archivedTopics.length === 0 ? (
-            <p className="px-2.5 py-2 text-[11.5px] leading-relaxed text-[var(--mote-text-muted)]">
-              {t("sidebar.emptyStreams")}
-            </p>
-          ) : (
-            <div className="space-y-0.5">
-              {mainTopics.map((item) => (
-                <TopicSidebarRow
-                  key={item.name}
-                  item={item}
-                  selected={!settingsOpen && view.kind === "topic" && view.topic === item.name}
-                  renaming={renamingStream === item.name}
-                  renameDraft={renameDraft}
-                  confirmingDelete={confirmDeleteStream === item.name}
-                  renameTooltip={t("sidebar.renameStreamTooltip")}
-                  renamePlaceholder={t("sidebar.renameStreamPlaceholder")}
-                  pinTooltip={item.pinned ? t("sidebar.unpin") : t("sidebar.pin")}
-                  deleteTooltip={t("sidebar.deleteStreamTooltip")}
-                  confirmDeleteLabel={t("common.confirmDeleteShort")}
-                  onSelect={() => {
-                    setConfirmDeleteStream(null);
-                    void setView({ kind: "topic", topic: item.name });
-                  }}
-                  onStartRename={() => startRenameStream(item.name)}
-                  onRenameDraftChange={setRenameDraft}
-                  onCommitRename={() => void commitRenameStream(item.name)}
-                  onCancelRename={cancelRenameStream}
-                  onTogglePin={() => {
-                    if (item.pinned) void unpinStream(item.name);
-                    else void pinStream(item.name);
-                  }}
-                  onRequestDelete={() => {
-                    if (item.count === 0) void deleteStream(item.name);
-                    else setConfirmDeleteStream(item.name);
-                  }}
-                  onConfirmDelete={() => {
-                    setConfirmDeleteStream(null);
-                    void deleteStream(item.name);
-                  }}
-                  onCancelDelete={() => setConfirmDeleteStream(null)}
-                  onContextMenu={(e) => handleTopicContextMenu(e, item)}
-                />
-              ))}
-            </div>
-          )}
-
-          {/* 归档主题流（折叠区） */}
-          {archivedTopics.length > 0 && (
-            <div className="mt-2.5">
+          {/* 瀑布流小节（置顶流 + 最近最活跃流，默认最多 8 个，外加「全部瀑布流」全景台入口） */}
+          <div className="mt-3.5 flex shrink-0 flex-col">
+            <div className="mb-1 flex shrink-0 items-center justify-between px-2">
+              <span className="text-[11px] font-medium tracking-wide text-[var(--mote-text-muted)]">
+                {t("sidebar.streams")}
+              </span>
               <button
                 type="button"
-                onClick={() => setArchivedExpanded((v) => !v)}
-                className="flex w-full items-center gap-1 rounded-md px-2 py-1 text-[11px] text-[var(--mote-text-muted)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text-secondary)]"
+                onClick={() => {
+                  setCreatingStream(true);
+                  requestAnimationFrame(() => newInputRef.current?.focus());
+                }}
+                title={t("sidebar.newStream")}
+                className="flex h-5 w-5 items-center justify-center rounded-md text-[var(--mote-text-muted)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
               >
-                <ChevronRight
-                  className={`h-3 w-3 transition-transform duration-150 ${
-                    archivedExpanded ? "rotate-90" : ""
-                  }`}
-                />
-                <span>{t("sidebar.archived")}</span>
-                <span className="tabular-nums opacity-75">{archivedTopics.length}</span>
+                <Plus className="h-3.5 w-3.5" strokeWidth={1.8} />
               </button>
-
-              {archivedExpanded && (
-                <div className="mt-0.5 space-y-0.5">
-                  {archivedTopics.map((item) => (
-                    <TopicSidebarRow
-                      key={item.name}
-                      item={item}
-                      selected={!settingsOpen && view.kind === "topic" && view.topic === item.name}
-                      renaming={renamingStream === item.name}
-                      renameDraft={renameDraft}
-                      confirmingDelete={confirmDeleteStream === item.name}
-                      renameTooltip={t("sidebar.renameStreamTooltip")}
-                      renamePlaceholder={t("sidebar.renameStreamPlaceholder")}
-                      pinTooltip={t("sidebar.pin")}
-                      deleteTooltip={t("sidebar.deleteStreamTooltip")}
-                      confirmDeleteLabel={t("common.confirmDeleteShort")}
-                      onSelect={() => {
-                        setConfirmDeleteStream(null);
-                        void setView({ kind: "topic", topic: item.name });
-                      }}
-                      onStartRename={() => startRenameStream(item.name)}
-                      onRenameDraftChange={setRenameDraft}
-                      onCommitRename={() => void commitRenameStream(item.name)}
-                      onCancelRename={cancelRenameStream}
-                      onTogglePin={() => void pinStream(item.name)}
-                      onRequestDelete={() => {
-                        if (item.count === 0) void deleteStream(item.name);
-                        else setConfirmDeleteStream(item.name);
-                      }}
-                      onConfirmDelete={() => {
-                        setConfirmDeleteStream(null);
-                        void deleteStream(item.name);
-                      }}
-                      onCancelDelete={() => setConfirmDeleteStream(null)}
-                      onContextMenu={(e) => handleTopicContextMenu(e, item)}
-                    />
-                  ))}
-                </div>
-              )}
             </div>
-          )}
-        </div>
+
+            {creatingStream && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleCreateStream();
+                }}
+                className="mb-1 shrink-0 px-1"
+              >
+                <input
+                  ref={newInputRef}
+                  value={newStreamName}
+                  onChange={(e) => setNewStreamName(e.target.value)}
+                  onBlur={() => {
+                    if (!newStreamName.trim()) setCreatingStream(false);
+                  }}
+                  onKeyDown={(e) => {
+                    if (isImeComposing(e)) {
+                      if (e.key === "Enter") e.preventDefault();
+                      return;
+                    }
+                    if (e.key === "Escape") {
+                      setNewStreamName("");
+                      setCreatingStream(false);
+                    }
+                  }}
+                  placeholder={t("sidebar.newStreamPlaceholder")}
+                  className="h-7 w-full rounded-lg border border-[var(--mote-accent)]/50 bg-[var(--mote-card-fresh)] px-2.5 text-[12px] text-[var(--mote-text)] outline-none placeholder:text-[var(--mote-text-muted)]"
+                />
+              </form>
+            )}
+
+            {mainTopics.length === 0 ? (
+              <p className="px-2.5 py-2 text-[11.5px] leading-relaxed text-[var(--mote-text-muted)]">
+                {t("sidebar.emptyStreams")}
+              </p>
+            ) : (
+              <div className="space-y-0.5">
+                {mainTopics.map((item) => (
+                  <TopicSidebarRow
+                    key={item.name}
+                    item={item}
+                    selected={!settingsOpen && viewTopics.includes(item.name)}
+                    renaming={renamingStream === item.name}
+                    renameDraft={renameDraft}
+                    confirmingDelete={confirmDeleteStream === item.name}
+                    renameTooltip={t("sidebar.renameStreamTooltip")}
+                    renamePlaceholder={t("sidebar.renameStreamPlaceholder")}
+                    pinTooltip={item.pinned ? t("sidebar.unpin") : t("sidebar.pin")}
+                    deleteTooltip={t("sidebar.deleteStreamTooltip")}
+                    confirmDeleteLabel={t("common.confirmDeleteShort")}
+                    onSelect={() => {
+                      setConfirmDeleteStream(null);
+                      void setView({ kind: "topic", topic: item.name });
+                    }}
+                    onStartRename={() => startRenameStream(item.name)}
+                    onRenameDraftChange={setRenameDraft}
+                    onCommitRename={() => void commitRenameStream(item.name)}
+                    onCancelRename={cancelRenameStream}
+                    onTogglePin={() => {
+                      if (item.pinned) void unpinStream(item.name);
+                      else void pinStream(item.name);
+                    }}
+                    onRequestDelete={() => {
+                      if (item.count === 0) void deleteStream(item.name);
+                      else setConfirmDeleteStream(item.name);
+                    }}
+                    onConfirmDelete={() => {
+                      setConfirmDeleteStream(null);
+                      void deleteStream(item.name);
+                    }}
+                    onCancelDelete={() => setConfirmDeleteStream(null)}
+                    onContextMenu={(e) => handleTopicContextMenu(e, item)}
+                  />
+                ))}
+              </div>
+            )}
+
+            {/* 全部瀑布流（动态全景台与时光回放入口） */}
+            <div className="mt-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  if (settingsOpen) closeSettings();
+                  void setView({ kind: "explorer" });
+                }}
+                title={t("sidebar.allStreamsTooltip")}
+                className={`flex h-8 w-full items-center justify-between rounded-lg px-2 text-[12.5px] transition-colors ${
+                  isExplorerActive
+                    ? "bg-[var(--mote-active)] font-medium text-[var(--mote-accent)]"
+                    : "text-[var(--mote-text-secondary)] hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
+                }`}
+              >
+                <span className="flex min-w-0 items-center gap-2 truncate">
+                  <Compass
+                    className={`h-3.5 w-3.5 shrink-0 ${
+                      isExplorerActive
+                        ? "text-[var(--mote-accent)]"
+                        : "text-[var(--mote-text-muted)]"
+                    }`}
+                    strokeWidth={1.8}
+                  />
+                  <span className="truncate">{t("sidebar.allStreams")}</span>
+                </span>
+                <span
+                  className={`rounded-full px-1.5 py-0.5 text-[10.5px] leading-none tabular-nums ${
+                    isExplorerActive
+                      ? "bg-[var(--mote-accent-soft)] font-medium text-[var(--mote-accent)]"
+                      : "bg-[var(--mote-hover)] text-[var(--mote-text-muted)]"
+                  }`}
+                >
+                  {totalStreamCount}
+                </span>
+              </button>
+            </div>
+          </div>
         </nav>
 
         {/* 中间独立滚动区：最近编辑 */}
@@ -553,7 +570,6 @@ export function Sidebar() {
 
       {/* 底部固定区：设置（点击设置后在按钮上方以原版竖线子目录样式向上覆盖展开，不挤压上方列表） */}
       <div className="relative shrink-0 px-2 py-2">
-        {/* 设置子目录：脱离文档流向上覆盖，使用与侧边栏像素一致的不透明底色层叠防止透字 */}
         {settingsOpen && (
           <div className="absolute bottom-full left-0 right-0 z-20 bg-[var(--mote-paper)]">
             <div className="mote-scroll max-h-[calc(100vh-96px)] overflow-y-auto bg-[var(--mote-sidebar)] px-2 pb-1 pt-2">

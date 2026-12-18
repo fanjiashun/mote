@@ -97,6 +97,7 @@ impl SharedVaultHandles {
             self.config.pinned_streams.clone(),
         )
         .map_err(|e| format!("打开共享 Vault 句柄失败: {}", e))?;
+        vault.set_auto_organize_enabled(self.config.auto_organize_enabled);
         vault.set_suppressed_watcher_hashes(Arc::clone(&self.suppressed_hashes));
         Ok(vault)
     }
@@ -618,6 +619,7 @@ pub fn open_vault_bundle(
     .map_err(|e| format!("打开 Vault 失败: {}", e))?;
 
     let vector_cache = vault.vector_cache();
+    vault.set_auto_organize_enabled(resolved_cfg.auto_organize_enabled);
     vault.set_suppressed_watcher_hashes(Arc::clone(&suppressed_hashes));
 
     let read_pool = Arc::new(ReadPool::open(

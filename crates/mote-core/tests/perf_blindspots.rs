@@ -132,6 +132,8 @@ fn benchmark_blindspots_10k_and_vad_and_import() {
             version: 1,
             topics: vec![d_zh.to_string()],
             topics_locked: false,
+            topic_sources: std::collections::BTreeMap::new(),
+            note_kind: mote_core::NoteKind::Note,
             tags: analysis.inline_tags,
             summary: analysis.auto_summary,
             has_image: analysis.has_image,

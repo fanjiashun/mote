@@ -13,18 +13,22 @@ use mote_core::local_asr::{
     AsrSmokeTestResult, RemoteAsrClient,
 };
 use mote_core::model::{RecordingMeta, TranscriptSegment};
-use mote_core::organize::{analyze_body, load_taxonomy_store};
+use mote_core::organize::{analyze_body, infer_note_kind, load_taxonomy_store};
 use mote_core::storage::write_atomic;
 use mote_core::templates::{
     self, apply_summary_to_body, generate_meeting_summary_streaming, MeetingTemplate,
     SaveTemplateInput, SummaryApplyMode,
 };
+use mote_core::vault::build_local_ask_summary;
 use mote_core::{
-    AskCitation, AskNotesResponse, CreateNoteInput, EmbeddingPreset, GlobalConfig, ListNotesFilter,
-    LlmClient, LlmConnectionTestResult, LocalModelManager, ModelDownloadProgress,
-    ModelPresetsSnapshot, Note, NoteSummary, OrganizeNoteInput, ReclusterMapping, ReclusterReport,
-    RelatedNotesResult, SavedAttachment, SearchHit, SearchMode, SearchQuery, StreamCard,
-    StreamPage, StreamQuery, TaxonomyOverview, TimelineMonth,
+    parse_natural_query as parse_natural_query_core, ApplyAuditNoteChange, ApplyAuditResult,
+    AskCitation, AskNotesResponse, ClassificationAuditReport, ClassificationRules, CreateNoteInput,
+    EmbeddingPreset, GlobalConfig, ListNotesFilter, LlmClient, LlmConnectionTestResult,
+    LocalModelManager, MarkStreamSourceResult, ModelDownloadProgress, ModelPresetsSnapshot, Note,
+    NoteKind, NoteSummary, OrganizeNoteInput, ParsedNaturalQuery, RelatedNotesResult,
+    SavedAttachment, SearchHit, SearchMode, SearchQuery, StreamCard, StreamExplorerData,
+    StreamMergeProposal, StreamPage, StreamQuery, TaxonomyOverview, TimelineMonth, TopicSource,
+    UndoAuditResult,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
@@ -42,7 +46,6 @@ use crate::state::{
 };
 
 const SUMMARY_DELTA_THROTTLE: StdDuration = StdDuration::from_millis(40);
-const DEFAULT_TRASH_LIST_LIMIT: usize = 10_000;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AppStateDto {
@@ -116,6 +119,7 @@ fn read_note_lockfree(vault_path: &Path, id: &str, in_trash: bool) -> Result<Not
         None => {
             let analysis = analyze_body(&body);
             let mut m = fallback_meta_from_raw(id.to_string(), &body, Local::now());
+            m.note_kind = infer_note_kind(&analysis.auto_title, &body, &analysis, false);
             m.title = analysis.auto_title;
             m.summary = analysis.auto_summary;
             m.tags = analysis.inline_tags;
@@ -247,52 +251,6 @@ fn save_attachment_base64_lockfree(
     })
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    for (idx, ch) in s.chars().enumerate() {
-        if idx >= max_chars {
-            out.push('…');
-            break;
-        }
-        out.push(ch);
-    }
-    out
-}
-
-fn build_local_ask_summary(question: &str, hits: &[SearchHit], llm_failed: bool) -> String {
-    let mut lines = Vec::new();
-    if llm_failed {
-        lines.push(format!(
-            "远端 LLM 暂时不可用，已自动基于本地混合检索整理出与「{}」最相关的 {} 篇笔记：",
-            question,
-            hits.len()
-        ));
-    } else {
-        lines.push(format!(
-            "围绕「{}」，共检索到 {} 篇高相关笔记（未配置 LLM，展示结构化原文摘录）：",
-            question,
-            hits.len()
-        ));
-    }
-    lines.push(String::new());
-
-    for (idx, hit) in hits.iter().enumerate() {
-        let num = idx + 1;
-        let topics = if hit.note.topics.is_empty() {
-            String::new()
-        } else {
-            format!("（主题：{}）", hit.note.topics.join("、"))
-        };
-        let snippet_clean = truncate_chars(hit.snippet.replace('\n', " ").trim(), 160);
-        lines.push(format!(
-            "- [{}] **{}**{}：{}",
-            num, hit.note.title, topics, snippet_clean
-        ));
-    }
-
-    lines.join("\n")
-}
-
 /// 在持有 `runtime` 锁时安全合并并发配置变更：
 /// 若 `save_config` 执行期间发生了 `update_pinned_streams`/`rename_stream`/`delete_stream` 等操作
 /// 修改了 `pinned_streams` 而本次 `save_config` 未主动改动该字段，则保留最新值防 TOCTOU 覆写。
@@ -337,11 +295,14 @@ pub async fn get_app_state(state: State<'_, AppState>) -> Result<AppStateDto, St
     .map_err(|e| format!("读取应用状态任务异常: {}", e))?
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn list_notes(
     state: State<'_, AppState>,
     topic: Option<String>,
+    topics: Option<Vec<String>>,
     tag: Option<String>,
+    note_kind: Option<NoteKind>,
     uncategorized_only: Option<bool>,
     limit: Option<usize>,
     offset: Option<usize>,
@@ -349,7 +310,9 @@ pub async fn list_notes(
     let read_pool = state.read_pool()?;
     let filter = ListNotesFilter {
         topic: topic.filter(|s| !s.trim().is_empty()),
+        topics: topics.unwrap_or_default(),
         tag: tag.filter(|s| !s.trim().is_empty()),
+        note_kind,
         uncategorized_only: uncategorized_only.unwrap_or(false),
         limit,
         offset,
@@ -366,12 +329,14 @@ pub async fn list_notes(
 pub async fn list_stream(
     state: State<'_, AppState>,
     topic: Option<String>,
+    topics: Option<Vec<String>>,
     tag: Option<String>,
     query: Option<String>,
     has_image: Option<bool>,
     has_code: Option<bool>,
     has_todo: Option<bool>,
     has_link: Option<bool>,
+    note_kind: Option<NoteKind>,
     uncategorized_only: Option<bool>,
     in_trash: Option<bool>,
     before_created_at: Option<String>,
@@ -385,12 +350,14 @@ pub async fn list_stream(
     let parsed_after = parse_datetime_opt(after_created_at)?;
     let stream_query = StreamQuery {
         topic: topic.filter(|s| !s.trim().is_empty()),
+        topics: topics.unwrap_or_default(),
         tag: tag.filter(|s| !s.trim().is_empty()),
         query: query.filter(|s| !s.trim().is_empty()),
         has_image,
         has_code,
         has_todo,
         has_link,
+        note_kind,
         uncategorized_only: uncategorized_only.unwrap_or(false),
         in_trash: in_trash.unwrap_or(false),
         before_created_at: parsed_before,
@@ -413,23 +380,27 @@ pub async fn list_stream(
 pub async fn list_timeline_months(
     state: State<'_, AppState>,
     topic: Option<String>,
+    topics: Option<Vec<String>>,
     tag: Option<String>,
     query: Option<String>,
     has_image: Option<bool>,
     has_code: Option<bool>,
     has_todo: Option<bool>,
     has_link: Option<bool>,
+    note_kind: Option<NoteKind>,
     uncategorized_only: Option<bool>,
     in_trash: Option<bool>,
 ) -> Result<Vec<TimelineMonth>, String> {
     let stream_query = StreamQuery {
         topic: topic.filter(|s| !s.trim().is_empty()),
+        topics: topics.unwrap_or_default(),
         tag: tag.filter(|s| !s.trim().is_empty()),
         query: query.filter(|s| !s.trim().is_empty()),
         has_image,
         has_code,
         has_todo,
         has_link,
+        note_kind,
         uncategorized_only: uncategorized_only.unwrap_or(false),
         in_trash: in_trash.unwrap_or(false),
         ..Default::default()
@@ -494,6 +465,9 @@ pub async fn merge_notes(
     target_id: String,
     source_id: String,
 ) -> Result<Note, String> {
+    // 合并会将 source_id 移入回收站并改写 target_id，严格禁止操作正在录音的卡片
+    ensure_not_recording_note(&state, &source_id)?;
+    ensure_not_recording_note(&state, &target_id)?;
     let note = run_with_runtime(&state, move |rt| {
         rt.vault.merge_notes(&target_id, &source_id).map_err(map_err)
     })
@@ -643,25 +617,6 @@ pub async fn rename_stream(
         config: updated_cfg,
         updated_notes,
     })
-}
-
-#[tauri::command]
-pub async fn list_trash(
-    state: State<'_, AppState>,
-    limit: Option<usize>,
-    offset: Option<usize>,
-) -> Result<Vec<NoteSummary>, String> {
-    let read_pool = state.read_pool()?;
-    let filter = ListNotesFilter {
-        limit: Some(limit.unwrap_or(DEFAULT_TRASH_LIST_LIMIT)),
-        offset,
-        ..Default::default()
-    };
-    tauri::async_runtime::spawn_blocking(move || {
-        read_pool.with_conn(|db| db.list_notes(&filter, true).map_err(map_err))
-    })
-    .await
-    .map_err(|e| format!("读取回收站列表任务异常: {}", e))?
 }
 
 /// 纯只读文件操作：直接基于 config_snapshot 无锁直读，绝不争抢全局 runtime 写锁
@@ -815,6 +770,7 @@ pub async fn organize_note(
                     summary,
                     lock_topics,
                     force_override_locked: force_override_locked.unwrap_or(false),
+                    source: Some(TopicSource::Manual),
                 },
             )
             .map_err(map_err)
@@ -856,18 +812,21 @@ pub async fn search_notes(
     state: State<'_, AppState>,
     query: String,
     topic: Option<String>,
+    topics: Option<Vec<String>>,
     tag: Option<String>,
     uncategorized_only: Option<bool>,
     has_image: Option<bool>,
     has_code: Option<bool>,
     has_todo: Option<bool>,
     has_link: Option<bool>,
+    note_kind: Option<NoteKind>,
     since: Option<String>,
     until: Option<String>,
     days: Option<i64>,
     limit: Option<usize>,
     offset: Option<usize>,
     mode: Option<SearchMode>,
+    soft_topics: Option<bool>,
 ) -> Result<Vec<SearchHit>, String> {
     let parsed_since = match parse_datetime_opt(since)? {
         Some(dt) => Some(dt),
@@ -877,17 +836,20 @@ pub async fn search_notes(
     let search_query = SearchQuery {
         query,
         topic: topic.filter(|s| !s.trim().is_empty()),
+        topics: topics.unwrap_or_default(),
         tag: tag.filter(|s| !s.trim().is_empty()),
         uncategorized_only: uncategorized_only.unwrap_or(false),
         has_image,
         has_code,
         has_todo,
         has_link,
+        note_kind,
         since: parsed_since,
         until: parsed_until,
         limit,
         offset,
         mode: mode.unwrap_or_default(),
+        soft_topics: soft_topics.unwrap_or(false),
     };
     let (_vault_path, _config, embedder, read_pool) = state.snapshot_read_context()?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -897,18 +859,42 @@ pub async fn search_notes(
     .map_err(|e| format!("检索任务异常: {}", e))?
 }
 
-/// 检索阶段直接复用 ReadPool + 无锁读盘，避免每次问答新建 SQLite 写连接
+/// 纯只读自然语言拆解：无锁读取 `note_topics` 去重索引，毫秒级返回多瀑布流结构化检索意图
+#[tauri::command]
+pub async fn parse_natural_query(
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<ParsedNaturalQuery, String> {
+    let (_vault_path, _config, _embedder, read_pool) = state.snapshot_read_context()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let known_topics = read_pool
+            .with_conn(|db| db.list_distinct_topics().map_err(map_err))
+            .unwrap_or_default();
+        Ok(parse_natural_query_core(&query, Local::now(), &known_topics))
+    })
+    .await
+    .map_err(|e| format!("自然语言解析任务异常: {}", e))?
+}
+
+/// 检索阶段直接复用 ReadPool + 无锁读盘，避免每次问答新建 SQLite 写连接（单流极简语义）
 #[tauri::command]
 pub async fn ask_notes(
     state: State<'_, AppState>,
     question: String,
     limit: Option<usize>,
+    topics: Option<Vec<String>>,
 ) -> Result<AskNotesResponse, String> {
     let (vault_path, config, embedder, read_pool) = state.snapshot_read_context()?;
     let effective_limit = match limit.unwrap_or(6) {
         0 => 6,
         n => n.min(20),
     };
+    // 单流极简：即便外部传入数组也仅取首个非空主瀑布流，绝不拼多流 AND 交集
+    let explicit_topic: Option<String> = topics
+        .unwrap_or_default()
+        .into_iter()
+        .map(|raw| raw.trim().trim_start_matches('#').trim().to_string())
+        .find(|s| !s.is_empty());
     tauri::async_runtime::spawn_blocking(move || {
         let trimmed_q = question.trim();
         if trimmed_q.is_empty() {
@@ -916,25 +902,70 @@ pub async fn ask_notes(
                 answer: "请输入你想向笔记库提出的问题。".to_string(),
                 used_llm: false,
                 citations: Vec::new(),
+                parsed_query: None,
             });
         }
 
-        let search_query = SearchQuery {
-            query: trimmed_q.to_string(),
-            limit: Some(effective_limit),
-            mode: SearchMode::Hybrid,
-            ..Default::default()
+        let known_topics = read_pool
+            .with_conn(|db| db.list_distinct_topics().map_err(map_err))
+            .unwrap_or_default();
+        let parsed = parse_natural_query_core(trimmed_q, Local::now(), &known_topics);
+        let has_structured = parsed.has_structured_filters();
+        let parsed_for_resp = has_structured.then_some(parsed.clone());
+
+        let apply_single_topic_scope = |q: &mut SearchQuery| {
+            if let Some(ref tp) = explicit_topic {
+                q.topic = Some(tp.clone());
+                q.topics = vec![tp.clone()];
+                q.soft_topics = false;
+            }
         };
-        let hits = read_pool.with_conn(|db| {
-            db.search(&search_query, embedder.as_ref())
-                .map_err(map_err)
-        })?;
+
+        let mut hits = if has_structured {
+            let mut structured_q = parsed.to_search_query(effective_limit);
+            apply_single_topic_scope(&mut structured_q);
+            read_pool.with_conn(|db| {
+                db.search(&structured_q, embedder.as_ref())
+                    .map_err(map_err)
+            })?
+        } else {
+            let mut fallback_q = SearchQuery {
+                query: trimmed_q.to_string(),
+                limit: Some(effective_limit),
+                mode: SearchMode::Hybrid,
+                ..Default::default()
+            };
+            apply_single_topic_scope(&mut fallback_q);
+            read_pool.with_conn(|db| {
+                db.search(&fallback_q, embedder.as_ref())
+                    .map_err(map_err)
+            })?
+        };
+
+        if hits.is_empty() && has_structured {
+            let mut fallback_q = SearchQuery {
+                query: trimmed_q.to_string(),
+                limit: Some(effective_limit),
+                mode: SearchMode::Hybrid,
+                ..Default::default()
+            };
+            apply_single_topic_scope(&mut fallback_q);
+            hits = read_pool.with_conn(|db| {
+                db.search(&fallback_q, embedder.as_ref())
+                    .map_err(map_err)
+            })?;
+        }
 
         if hits.is_empty() {
+            let empty_msg = match explicit_topic {
+                Some(ref tp) => format!("在瀑布流「{}」中未检索到与「{}」直接相关的笔记。", tp, trimmed_q),
+                None => format!("在当前笔记库中未检索到与「{}」直接相关的笔记。", trimmed_q),
+            };
             return Ok(AskNotesResponse {
-                answer: format!("在当前笔记库中未检索到与「{}」直接相关的笔记。", trimmed_q),
+                answer: empty_msg,
                 used_llm: false,
                 citations: Vec::new(),
+                parsed_query: parsed_for_resp,
             });
         }
 
@@ -970,6 +1001,7 @@ pub async fn ask_notes(
                         answer,
                         used_llm: true,
                         citations,
+                        parsed_query: parsed_for_resp,
                     });
                 }
                 Ok(_) | Err(_) => {
@@ -978,6 +1010,7 @@ pub async fn ask_notes(
                         answer: fallback,
                         used_llm: false,
                         citations,
+                        parsed_query: parsed_for_resp,
                     });
                 }
             }
@@ -988,6 +1021,7 @@ pub async fn ask_notes(
             answer,
             used_llm: false,
             citations,
+            parsed_query: parsed_for_resp,
         })
     })
     .await
@@ -1029,28 +1063,59 @@ pub async fn list_taxonomy(state: State<'_, AppState>) -> Result<TaxonomyOvervie
     .map_err(|e| format!("读取主题概览任务异常: {}", e))?
 }
 
+/// 瀑布流全景台聚合视图（纯只读无锁 SQLite 聚合，万条笔记毫秒级返回）
 #[tauri::command]
-pub async fn recluster_topics(
+pub async fn get_stream_explorer(
+    state: State<'_, AppState>,
+    query: Option<String>,
+    selected_topics: Option<Vec<String>>,
+    include_archived: Option<bool>,
+    since: Option<String>,
+    until: Option<String>,
+) -> Result<StreamExplorerData, String> {
+    let (_vault_path, config, embedder, read_pool) = state.snapshot_read_context()?;
+    let topics_vec = selected_topics.unwrap_or_default();
+    let inc_archived = include_archived.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        read_pool.with_conn(|db| {
+            db.get_stream_explorer(
+                query.as_deref(),
+                &topics_vec,
+                inc_archived,
+                config.active_topic_days,
+                &config.pinned_streams,
+                embedder.as_ref(),
+                since.as_deref(),
+                until.as_deref(),
+            )
+            .map_err(map_err)
+        })
+    })
+    .await
+    .map_err(|e| format!("读取瀑布流全景台任务异常: {}", e))?
+}
+
+/// 老文件分类体检（纯只读分析、零写盘）：返回完整变更账单供前端展示与勾选确认
+#[tauri::command]
+pub async fn audit_classification(
     app: AppHandle,
     state: State<'_, AppState>,
-    mappings: Option<Vec<ReclusterMapping>>,
-) -> Result<ReclusterReport, String> {
+) -> Result<ClassificationAuditReport, String> {
     let handles = state.snapshot_shared_vault_handles()?;
-    let list = mappings.unwrap_or_default();
     let app_for_ev = app.clone();
-    let report = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         let vault = handles.open_vault()?;
         let mut last_stage = String::new();
         let mut last_emit = Instant::now() - StdDuration::from_secs(1);
         vault
-            .recluster_topics_with_config(&list, Some(&handles.config), |progress| {
+            .audit_classification_with_progress(&handles.config, |progress| {
                 let stage_changed = progress.stage != last_stage;
-                let is_boundary = progress.scanned == 0 || progress.scanned >= progress.total;
+                let is_boundary = progress.processed == 0 || progress.processed >= progress.total;
                 if stage_changed
                     || is_boundary
                     || last_emit.elapsed() >= StdDuration::from_millis(80)
                 {
-                    let _ = app_for_ev.emit("recluster-progress", &progress);
+                    let _ = app_for_ev.emit("classification-audit-progress", &progress);
                     last_stage = progress.stage.clone();
                     last_emit = Instant::now();
                 }
@@ -1058,10 +1123,158 @@ pub async fn recluster_topics(
             .map_err(map_err)
     })
     .await
-    .map_err(|e| format!("后台主题重洗任务失败: {}", e))??;
+    .map_err(|e| format!("后台分类体检任务失败: {}", e))?
+}
 
+/// 应用用户审阅勾选的分类体检变更账单（零重算向量，落盘含置顶流快照的可撤销记录）
+#[tauri::command]
+pub async fn apply_classification_audit(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    audit_id: String,
+    changes: Vec<ApplyAuditNoteChange>,
+    stream_merges: Option<Vec<StreamMergeProposal>>,
+) -> Result<ApplyAuditResult, String> {
+    let handles = state.snapshot_shared_vault_handles()?;
+    let current_pins = handles.config.pinned_streams.clone();
+    let merges = stream_merges.unwrap_or_default();
+    let merges_for_pins = merges.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let vault = handles.open_vault()?;
+        vault
+            .apply_classification_audit_with_pins(&audit_id, &changes, &merges, Some(&current_pins))
+            .map_err(map_err)
+    })
+    .await
+    .map_err(|e| format!("应用分类体检变更失败: {}", e))??;
+
+    // 若用户勾选了流合并/旧编号规范化提案，同步迁移置顶流列表并立即更新共享配置快照（不吞错）
+    if !merges_for_pins.is_empty() && result.merged_streams > 0 {
+        let maybe_updated = run_with_runtime(&state, move |rt| {
+            let mut changed = false;
+            let mut next_pins: Vec<String> = Vec::with_capacity(rt.config.pinned_streams.len());
+            for p in &rt.config.pinned_streams {
+                let mut mapped = p.clone();
+                for m in &merges_for_pins {
+                    if m.from_topics.iter().any(|f| f.trim() == p.trim()) {
+                        mapped = m.target_topic.trim().to_string();
+                        changed = true;
+                        break;
+                    }
+                }
+                if !mapped.is_empty() && !next_pins.contains(&mapped) {
+                    next_pins.push(mapped);
+                }
+            }
+            if changed {
+                rt.config.pinned_streams = next_pins.clone();
+                rt.vault.set_pinned_streams(next_pins);
+                rt.config.save().map_err(map_err)?;
+                Ok(Some((rt.vault_path.clone(), rt.config.clone())))
+            } else {
+                Ok(None)
+            }
+        })
+        .await?;
+        if let Some((vault_path, updated_cfg)) = maybe_updated {
+            state.update_config_snapshot(vault_path, updated_cfg);
+        }
+    }
+
+    if result.updated_notes > 0 || result.merged_streams > 0 {
+        emit_vault_changed(&app, Vec::new(), None);
+    }
+    Ok(result)
+}
+
+/// 一键无损撤销最近一次分类体检应用（恢复笔记分类与来源、规则/别名及置顶流快照）
+#[tauri::command]
+pub async fn undo_classification_audit(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    audit_id: String,
+) -> Result<UndoAuditResult, String> {
+    let handles = state.snapshot_shared_vault_handles()?;
+    let (result, old_pins_opt) = tauri::async_runtime::spawn_blocking(move || {
+        let vault = handles.open_vault()?;
+        vault
+            .undo_classification_audit_with_pins(&audit_id)
+            .map_err(map_err)
+    })
+    .await
+    .map_err(|e| format!("撤销分类整理失败: {}", e))??;
+
+    if let Some(old_pins) = old_pins_opt {
+        let (vault_path, restored_cfg) = run_with_runtime(&state, move |rt| {
+            rt.config.pinned_streams = old_pins.clone();
+            rt.vault.set_pinned_streams(old_pins);
+            rt.config.save().map_err(map_err)?;
+            Ok((rt.vault_path.clone(), rt.config.clone()))
+        })
+        .await?;
+        state.update_config_snapshot(vault_path, restored_cfg);
+    }
+
+    // 无论是否仅恢复了规则/别名/置顶流，撤销成功即通知前端同步刷新
     emit_vault_changed(&app, Vec::new(), None);
-    Ok(report)
+    Ok(result)
+}
+
+/// 读取用户自定义的分类规则（纯只读直读 taxonomy.json，绝不重开 SQLite 或 ensure_layout）
+#[tauri::command]
+pub async fn get_classification_rules(
+    state: State<'_, AppState>,
+) -> Result<ClassificationRules, String> {
+    let (vault_path, _config) = state.snapshot_vault_and_config()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = load_taxonomy_store(&vault_path.join(".mote").join("taxonomy.json"))
+            .map_err(map_err)?;
+        Ok(ClassificationRules {
+            stream_descriptions: store.stream_descriptions,
+            keyword_rules: store.keyword_rules,
+        })
+    })
+    .await
+    .map_err(|e| format!("读取分类规则失败: {}", e))?
+}
+
+/// 保存用户自定义的分类规则（流说明 + 确定性关键词规则）
+#[tauri::command]
+pub async fn save_classification_rules(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    rules: ClassificationRules,
+) -> Result<ClassificationRules, String> {
+    let handles = state.snapshot_shared_vault_handles()?;
+    let saved = tauri::async_runtime::spawn_blocking(move || {
+        let vault = handles.open_vault()?;
+        vault.save_classification_rules(rules).map_err(map_err)
+    })
+    .await
+    .map_err(|e| format!("保存分类规则失败: {}", e))??;
+    emit_vault_changed(&app, Vec::new(), None);
+    Ok(saved)
+}
+
+/// 按瀑布流批量标记该流下所有活跃笔记的标签来源（如一键标记为「我手动建的流」）
+#[tauri::command]
+pub async fn mark_stream_source(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    topic: String,
+    source: TopicSource,
+) -> Result<MarkStreamSourceResult, String> {
+    let handles = state.snapshot_shared_vault_handles()?;
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let vault = handles.open_vault()?;
+        vault.mark_stream_source(&topic, source).map_err(map_err)
+    })
+    .await
+    .map_err(|e| format!("批量标记流来源失败: {}", e))??;
+    if res.updated_notes > 0 {
+        emit_vault_changed(&app, Vec::new(), None);
+    }
+    Ok(res)
 }
 
 fn ensure_not_recording_note(state: &State<'_, AppState>, note_id: &str) -> Result<(), String> {
@@ -1152,6 +1365,9 @@ pub async fn purge_notes_batch(
 
 #[tauri::command]
 pub async fn empty_trash(app: AppHandle, state: State<'_, AppState>) -> Result<usize, String> {
+    if state.is_recording_active() {
+        return Err("正在录制或保存会议录音，请等待结束后再清空回收站".to_string());
+    }
     let count = run_with_runtime(&state, |rt| rt.vault.empty_trash().map_err(map_err)).await?;
     emit_vault_changed(&app, Vec::new(), None);
     Ok(count)
@@ -1309,6 +1525,7 @@ pub async fn save_config(
 ) -> Result<GlobalConfig, String> {
     let normalized_vault = expand_tilde(&config.vault_path);
     config.vault_path = normalized_vault.clone();
+    config.sidebar_stream_limit = config.sidebar_stream_limit.clamp(1, 100);
 
     let (old_vault_path, old_config) = state.snapshot_vault_and_config()?;
     let path_changed = normalized_vault != old_vault_path;
@@ -1419,6 +1636,7 @@ pub async fn save_config(
             merged.vault_path = bundle.vault_path.clone();
             let mut new_vault = bundle.vault;
             new_vault.set_pinned_streams(merged.pinned_streams.clone());
+            new_vault.set_auto_organize_enabled(merged.auto_organize_enabled);
             merged.save().map_err(map_err)?;
 
             let prev_vault = std::mem::replace(&mut rt.vault, new_vault);
@@ -1468,6 +1686,10 @@ pub async fn save_config(
             }
             if merged.pinned_streams != rt.config.pinned_streams {
                 rt.vault.set_pinned_streams(merged.pinned_streams.clone());
+            }
+            if merged.auto_organize_enabled != rt.config.auto_organize_enabled {
+                rt.vault
+                    .set_auto_organize_enabled(merged.auto_organize_enabled);
             }
             merged.save().map_err(map_err)?;
             rt.config = merged.clone();
@@ -1582,6 +1804,7 @@ pub async fn download_model(
 
         let mut new_vault = bundle.vault;
         new_vault.set_pinned_streams(updated.pinned_streams.clone());
+        new_vault.set_auto_organize_enabled(updated.auto_organize_enabled);
 
         let prev_vault = std::mem::replace(&mut rt.vault, new_vault);
         let prev_watcher = std::mem::replace(&mut rt.watcher, bundle.watcher);
@@ -1722,11 +1945,14 @@ pub async fn delete_model(
         let resolved_path = bundle.vault_path.clone();
         let new_watcher_active = bundle.watcher.is_some();
 
-        let (old_watcher, old_vault) = run_with_runtime(&state, move |rt| {
-            let prev_vault = std::mem::replace(&mut rt.vault, bundle.vault);
+        let (latest_cfg, old_watcher, old_vault) = run_with_runtime(&state, move |rt| {
+            let mut new_vault = bundle.vault;
+            new_vault.set_pinned_streams(rt.config.pinned_streams.clone());
+            new_vault.set_auto_organize_enabled(rt.config.auto_organize_enabled);
+            let prev_vault = std::mem::replace(&mut rt.vault, new_vault);
             let prev_watcher = std::mem::replace(&mut rt.watcher, bundle.watcher);
             rt.vault_path = bundle.vault_path;
-            Ok((prev_watcher, prev_vault))
+            Ok((rt.config.clone(), prev_watcher, prev_vault))
         })
         .await?;
 
@@ -1738,7 +1964,7 @@ pub async fn delete_model(
         state.set_watcher_active(new_watcher_active);
         state.replace_shared_resources(
             resolved_path,
-            config.clone(),
+            latest_cfg,
             new_embedder,
             new_vector_cache,
             new_read_pool,
@@ -1830,12 +2056,6 @@ pub async fn fetch_llm_models(
 #[tauri::command]
 pub fn hide_quick_capture(app: AppHandle) -> Result<(), String> {
     shortcuts::hide_quick_capture(&app);
-    Ok(())
-}
-
-#[tauri::command]
-pub fn open_main_and_select(app: AppHandle, note_id: Option<String>) -> Result<(), String> {
-    shortcuts::open_main_window(&app, note_id.as_deref());
     Ok(())
 }
 

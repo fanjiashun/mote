@@ -15,6 +15,9 @@ import {
   Copy,
   FolderOpen,
   Check,
+  Plus,
+  X,
+  Hash,
 } from "lucide-react";
 import {
   openContextMenu,
@@ -296,6 +299,54 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
   const [summaryPopoverOpen, setSummaryPopoverOpen] = useState(false);
   const [confirmPurge, setConfirmPurge] = useState(false);
   const [relatedExpanded, setRelatedExpanded] = useState(false);
+  const [topicPickerOpen, setTopicPickerOpen] = useState(false);
+  const [topicPickerQuery, setTopicPickerQuery] = useState("");
+  const topicPickerRef = useRef<HTMLDivElement | null>(null);
+  const topicPickerInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!topicPickerOpen) {
+      setTopicPickerQuery("");
+      return;
+    }
+    requestAnimationFrame(() => topicPickerInputRef.current?.focus());
+    const onDocDown = (e: MouseEvent) => {
+      if (topicPickerRef.current && !topicPickerRef.current.contains(e.target as Node)) {
+        setTopicPickerOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
+      if (e.key === "Escape") {
+        setTopicPickerOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDocDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [topicPickerOpen]);
+
+  const handleQuickUpdateTopics = async (
+    nextTopics: string[],
+    opts?: { lockTopics?: boolean },
+  ) => {
+    const cleaned = Array.from(
+      new Set(nextTopics.map((x) => x.trim().replace(/^#+/, "").trim()).filter(Boolean)),
+    ).slice(0, 1);
+    const lockTopics =
+      opts?.lockTopics !== undefined
+        ? cleaned.length > 0 && opts.lockTopics
+        : cleaned.length > 0;
+    await useMoteStore.getState().updateCardMeta(noteId, {
+      topics: cleaned,
+      // 删光错分类时自动解锁；历史多流卡移出单个标签时保留原有锁定状态，避免误锁剩余 AI 流
+      lockTopics,
+      forceOverrideLocked: true,
+    });
+  };
 
   useEffect(() => {
     if (!relatedOpen) {
@@ -424,7 +475,7 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
         ? card.note.title.trim()
         : "";
     const currentBody = latestBodyRef.current.trim();
-    if (!currentTitle && !currentBody) {
+    if (!currentTitle && !currentBody && !hasAudio) {
       useMoteStore.getState().showNotice(t("toast.organizeEmpty"));
       return;
     }
@@ -794,6 +845,16 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
         },
       },
       { type: "separator", id: "sep-1" },
+      {
+        type: "item",
+        id: "edit-topics",
+        label: t("ctx.editStreams"),
+        icon: <Hash className="h-3.5 w-3.5" />,
+        onSelect: () => {
+          flushPendingSave();
+          setTopicPickerOpen(true);
+        },
+      },
       {
         type: "item",
         id: "ai-organize",
@@ -1396,25 +1457,171 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
         </div>
       )}
 
-      {/* 卡片底部极轻流归属胶囊 + 纯图标内联关联 */}
+      {/* 卡片底部极轻流归属胶囊（支持 hover 1-click 移出错流 / + 快捷换流） + 纯图标内联关联 */}
       {!compact && (card.note.topics.length > 0 || !isTrash) && (
         <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--mote-text-muted)]">
           {card.note.topics.map((topic) => (
-            <button
+            <span
               key={topic}
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                if (!isTrash) {
-                  void useMoteStore.getState().setView({ kind: "topic", topic });
-                }
-              }}
-              className="inline-flex items-center gap-1 rounded-md bg-[var(--mote-hover)] px-1.5 py-0.5 text-[11px] text-[var(--mote-text-secondary)] transition-colors hover:bg-[var(--mote-active)] hover:text-[var(--mote-accent)]"
+              className="group/chip inline-flex items-center rounded-md bg-[var(--mote-hover)] text-[11px] text-[var(--mote-text-secondary)] transition-colors hover:bg-[var(--mote-active)] hover:text-[var(--mote-accent)]"
             >
-              <span>{topic}</span>
-              {card.note.topics_locked && <Lock className="h-2.5 w-2.5 opacity-55" />}
-            </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (!isTrash) {
+                    void useMoteStore.getState().setView({ kind: "topic", topic });
+                  }
+                }}
+                className="inline-flex items-center gap-1 py-0.5 pl-1.5 pr-1"
+              >
+                <span>{topic}</span>
+                {card.note.topics_locked && <Lock className="h-2.5 w-2.5 opacity-55" />}
+              </button>
+              {!isTrash && (
+                <button
+                  type="button"
+                  title={t("card.removeStreamTooltip", { topic })}
+                  aria-label={t("card.removeStreamTooltip", { topic })}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    const remaining = card.note.topics.filter((x) => x !== topic);
+                    void handleQuickUpdateTopics(remaining, {
+                      lockTopics: remaining.length > 0 ? card.note.topics_locked : false,
+                    });
+                  }}
+                  className="mr-0.5 hidden h-4 w-4 items-center justify-center rounded text-[var(--mote-text-muted)] transition-colors hover:bg-[var(--mote-accent)]/15 hover:text-[var(--mote-accent)] group-hover/chip:flex"
+                >
+                  <X className="h-2.5 w-2.5" />
+                </button>
+              )}
+            </span>
           ))}
+
+          {!isTrash && (
+            <div className="relative" ref={topicPickerRef}>
+              <button
+                type="button"
+                title={t("card.addStreamTooltip")}
+                aria-label={t("card.addStreamTooltip")}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setTopicPickerOpen((o) => !o);
+                }}
+                className={`inline-flex h-5 items-center gap-0.5 rounded-md border px-1.5 text-[10.5px] transition-opacity ${
+                  topicPickerOpen
+                    ? "border-[var(--mote-accent)]/45 bg-[var(--mote-accent-soft)] text-[var(--mote-accent)] opacity-100"
+                    : "border-transparent text-[var(--mote-text-muted)] opacity-0 hover:border-[var(--mote-border)] hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)] group-hover:opacity-85"
+                }`}
+              >
+                <Plus className="h-3 w-3" />
+                {card.note.topics.length === 0 && (
+                  <span>{t("card.addStreamShort")}</span>
+                )}
+              </button>
+
+              {topicPickerOpen && (() => {
+                const state = useMoteStore.getState();
+                const pinned = state.config?.pinned_streams ?? [];
+                const active = state.taxonomy?.active_topics ?? [];
+                const archived = state.taxonomy?.archived_topics ?? [];
+                const seen = new Set<string>();
+                const allNames: string[] = [];
+                for (const s of pinned) {
+                  if (s && !seen.has(s)) {
+                    seen.add(s);
+                    allNames.push(s);
+                  }
+                }
+                for (const item of active) {
+                  if (item.name && !seen.has(item.name)) {
+                    seen.add(item.name);
+                    allNames.push(item.name);
+                  }
+                }
+                for (const item of archived) {
+                  if (item.name && !seen.has(item.name)) {
+                    seen.add(item.name);
+                    allNames.push(item.name);
+                  }
+                }
+                const q = topicPickerQuery.trim();
+                const qLower = q.toLowerCase();
+                const candidates = allNames.filter(
+                  (name) =>
+                    !card.note.topics.includes(name) &&
+                    (!qLower || name.toLowerCase().includes(qLower)),
+                );
+                const exactExists =
+                  Boolean(q) &&
+                  (allNames.some((n) => n.toLowerCase() === qLower) ||
+                    card.note.topics.some((n) => n.toLowerCase() === qLower));
+
+                return (
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="anim-qc-enter absolute bottom-6 left-0 z-40 w-52 rounded-xl border border-[var(--mote-border-strong)] bg-[var(--mote-surface-elevated)] p-1.5 shadow-[var(--mote-shadow-float)]"
+                  >
+                    <input
+                      ref={topicPickerInputRef}
+                      type="text"
+                      value={topicPickerQuery}
+                      onChange={(e) => setTopicPickerQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (isImeComposing(e)) return;
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          const pick = candidates[0] ?? (q && !exactExists ? q : null);
+                          if (pick) {
+                            setTopicPickerOpen(false);
+                            void handleQuickUpdateTopics([pick]);
+                          }
+                        }
+                      }}
+                      placeholder={t("card.streamPickerPlaceholder")}
+                      className="mb-1.5 h-7 w-full rounded-lg border border-[var(--mote-border)] bg-[var(--mote-paper)] px-2 text-[11.5px] text-[var(--mote-text)] outline-none placeholder:text-[var(--mote-text-muted)] focus:border-[var(--mote-accent)]"
+                    />
+                    <div className="mote-scroll max-h-44 space-y-0.5 overflow-y-auto">
+                      {candidates.slice(0, 20).map((name) => (
+                        <button
+                          key={name}
+                          type="button"
+                          onClick={() => {
+                            setTopicPickerOpen(false);
+                            void handleQuickUpdateTopics([name]);
+                          }}
+                          className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-[11.5px] text-[var(--mote-text)] transition-colors hover:bg-[var(--mote-hover)]"
+                        >
+                          <Hash className="h-3 w-3 shrink-0 text-[var(--mote-text-muted)]" />
+                          <span className="truncate">{name}</span>
+                        </button>
+                      ))}
+                      {q && !exactExists && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTopicPickerOpen(false);
+                            void handleQuickUpdateTopics([q]);
+                          }}
+                          className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-[11.5px] font-medium text-[var(--mote-accent)] transition-colors hover:bg-[var(--mote-accent-soft)]"
+                        >
+                          <Plus className="h-3 w-3 shrink-0" />
+                          <span className="truncate">
+                            {t("card.createAndAddStream", { name: q })}
+                          </span>
+                        </button>
+                      )}
+                      {candidates.length === 0 && (!q || exactExists) && (
+                        <p className="px-2 py-2 text-center text-[11px] text-[var(--mote-text-muted)]">
+                          {t("card.streamPickerEmpty")}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+          )}
 
           {!isTrash && (
             <button

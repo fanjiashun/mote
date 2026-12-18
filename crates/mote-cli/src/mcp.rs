@@ -3,8 +3,8 @@ use std::io::{self, BufRead, Write};
 use anyhow::Result;
 use chrono::{Duration, Local};
 use mote_core::{
-    list_templates, CreateNoteInput, GlobalConfig, ListNotesFilter, OrganizeNoteInput,
-    ReclusterMapping, SearchMode, SearchQuery, Vault,
+    list_templates, CreateNoteInput, GlobalConfig, ListNotesFilter, NoteKind, OrganizeNoteInput,
+    SearchMode, SearchQuery, TopicSource, Vault,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -313,14 +313,14 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "create_note",
-            "description": "零摩擦新建笔记，无需目录和强制标题，自动提取特征与初始归类。",
+            "description": "零摩擦新建笔记，无需目录和强制标题，自动提取特征与初始单流归类。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "content": { "type": "string", "description": "Markdown 正文内容" },
                     "title": { "type": "string", "description": "可选标题；省略时自动提取" },
-                    "topics": { "type": "array", "items": { "type": "string" }, "description": "可选主题列表（优先复用现有主题）" },
-                    "tags": { "type": "array", "items": { "type": "string" }, "description": "可选标签列表" },
+                    "topic": { "type": "string", "description": "可选主瀑布流（单流极简原则：每篇笔记最多归属 1 个主瀑布流，优先复用现有流）" },
+                    "tags": { "type": "array", "items": { "type": "string" }, "description": "可选关键词标签列表（多维线索由 tags 承接）" },
                     "summary": { "type": "string", "description": "可选一句话摘要" }
                 },
                 "required": ["content"]
@@ -365,13 +365,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "organize_note",
-            "description": "仅更新笔记元数据区（主题、标签、摘要、自动标题），严禁触碰正文且自动尊重用户 topics_locked 锁定。",
+            "description": "仅更新笔记元数据区（单个主瀑布流、标签、摘要、自动标题），严禁触碰正文且自动尊重用户 topics_locked 锁定；MCP 写入来源记为 ai。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": { "type": "string" },
                     "title": { "type": "string" },
-                    "topics": { "type": "array", "items": { "type": "string" } },
+                    "topic": { "type": "string", "description": "可选主瀑布流（单流极简：最多 1 个；传空串清空）" },
                     "tags": { "type": "array", "items": { "type": "string" } },
                     "summary": { "type": "string" }
                 },
@@ -380,13 +380,15 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "search_notes",
-            "description": "混合搜索笔记（FTS5 中文全文 + 向量语义 + 胶囊特征与时间过滤），返回带高亮片段和命中行号的结果。",
+            "description": "混合搜索笔记（FTS5 中文全文 + 向量语义 + 单瀑布流/胶囊特征与时间过滤），返回带高亮片段和命中行号的结果。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "搜索关键词或自然描述（可为空以配合特征过滤）" },
-                    "topic": { "type": "string" },
+                    "topic": { "type": "string", "description": "按单个主瀑布流筛选" },
                     "tag": { "type": "string" },
+                    "uncategorized_only": { "type": "boolean", "description": "仅检索未归类笔记" },
+                    "note_kind": { "type": "string", "enum": ["note", "meeting", "todo", "idea", "reference"] },
                     "has_image": { "type": "boolean" },
                     "has_code": { "type": "boolean" },
                     "has_todo": { "type": "boolean" },
@@ -412,12 +414,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "list_notes",
-            "description": "按时间倒序浏览笔记列表，可按主题、标签或未归类状态筛选。",
+            "description": "按时间倒序浏览笔记列表，可按单个主瀑布流、标签或未归类状态筛选。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "topic": { "type": "string" },
+                    "topic": { "type": "string", "description": "按单个主瀑布流筛选" },
                     "tag": { "type": "string" },
+                    "note_kind": { "type": "string", "enum": ["note", "meeting", "todo", "idea", "reference"] },
                     "uncategorized_only": { "type": "boolean" },
                     "limit": { "type": "integer", "default": 30 },
                     "offset": { "type": "integer", "default": 0 }
@@ -445,23 +448,15 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "recluster_topics",
-            "description": "一键无损重洗主题：支持传入近义主题合并映射或留空执行本地自动聚类，严格跳过用户锁定笔记且不动正文。",
+            "name": "rename_stream",
+            "description": "无损重命名或合并指定主瀑布流（自动迁移笔记归属、标签来源、别名与规则，绝不触碰正文）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "mappings": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "from": { "type": "array", "items": { "type": "string" } },
-                                "to": { "type": "string" }
-                            },
-                            "required": ["from", "to"]
-                        }
-                    }
-                }
+                    "from": { "type": "string", "description": "原瀑布流名称" },
+                    "to": { "type": "string", "description": "目标瀑布流名称（若已存在则自动合并）" }
+                },
+                "required": ["from", "to"]
             }
         },
         {
@@ -536,11 +531,12 @@ fn dispatch_tool(vault: &Vault, name: &str, args: &Value) -> std::result::Result
     match name {
         "create_note" => {
             let content = req_str(args, "content")?;
+            let single_topic = opt_single_topic(args);
             let note = vault
                 .create_note(CreateNoteInput {
                     body: content,
                     title: opt_str(args, "title"),
-                    topics: opt_str_vec(args, "topics"),
+                    topics: single_topic.map(|t| vec![t]),
                     tags: opt_str_vec(args, "tags"),
                     summary: opt_str(args, "summary"),
                     lock_topics: false,
@@ -576,17 +572,24 @@ fn dispatch_tool(vault: &Vault, name: &str, args: &Value) -> std::result::Result
         }
         "organize_note" => {
             let id = req_str(args, "id")?;
-            // MCP 调用强制 force_override_locked = false，绝不越权覆盖用户锁定的主题
+            // 保留旧参数 topics 反序列化兼容，并归一化为单流；传空串/空数组表示清空
+            let topics_opt = if args.get("topic").is_some() || args.get("topics").is_some() {
+                Some(opt_single_topic(args).into_iter().collect())
+            } else {
+                None
+            };
+            // MCP 调用强制 force_override_locked = false 且显式标记 source = Ai，绝不伪装为人类手动覆盖
             let note = vault
                 .organize_note(
                     &id,
                     OrganizeNoteInput {
                         title: opt_str(args, "title"),
-                        topics: opt_str_vec(args, "topics"),
+                        topics: topics_opt,
                         tags: opt_str_vec(args, "tags"),
                         summary: opt_str(args, "summary"),
                         lock_topics: None,
                         force_override_locked: false,
+                        source: Some(TopicSource::Ai),
                     },
                 )
                 .map_err(|e| e.to_string())?;
@@ -612,10 +615,13 @@ fn dispatch_tool(vault: &Vault, name: &str, args: &Value) -> std::result::Result
                 .and_then(|v| v.as_u64())
                 .map(|n| (n as usize).clamp(1, 200));
 
+            let note_kind = opt_str(args, "note_kind").map(|s| NoteKind::from_str_lossy(&s));
+            let single_topic = opt_single_topic(args);
             let hits = vault
                 .search_notes(&SearchQuery {
                     query,
-                    topic: opt_str(args, "topic"),
+                    topic: single_topic,
+                    topics: Vec::new(),
                     tag: opt_str(args, "tag"),
                     uncategorized_only: args
                         .get("uncategorized_only")
@@ -625,11 +631,13 @@ fn dispatch_tool(vault: &Vault, name: &str, args: &Value) -> std::result::Result
                     has_code: args.get("has_code").and_then(|v| v.as_bool()),
                     has_todo: args.get("has_todo").and_then(|v| v.as_bool()),
                     has_link: args.get("has_link").and_then(|v| v.as_bool()),
+                    note_kind,
                     since,
                     until: None,
                     limit,
                     offset: None,
                     mode,
+                    soft_topics: false,
                 })
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(hits).map_err(|e| e.to_string())
@@ -648,10 +656,14 @@ fn dispatch_tool(vault: &Vault, name: &str, args: &Value) -> std::result::Result
             serde_json::to_value(resp).map_err(|e| e.to_string())
         }
         "list_notes" => {
+            let note_kind = opt_str(args, "note_kind").map(|s| NoteKind::from_str_lossy(&s));
+            let single_topic = opt_single_topic(args);
             let notes = vault
                 .list_notes(&ListNotesFilter {
-                    topic: opt_str(args, "topic"),
+                    topic: single_topic,
+                    topics: Vec::new(),
                     tag: opt_str(args, "tag"),
+                    note_kind,
                     uncategorized_only: args
                         .get("uncategorized_only")
                         .and_then(|v| v.as_bool())
@@ -682,18 +694,17 @@ fn dispatch_tool(vault: &Vault, name: &str, args: &Value) -> std::result::Result
             let overview = vault.list_taxonomy().map_err(|e| e.to_string())?;
             serde_json::to_value(overview).map_err(|e| e.to_string())
         }
-        "recluster_topics" => {
-            let mappings: Vec<ReclusterMapping> = match args.get("mappings") {
-                Some(v) if !v.is_null() => {
-                    serde_json::from_value(v.clone()).map_err(|e| e.to_string())?
-                }
-                _ => Vec::new(),
-            };
-            let cfg = GlobalConfig::load().unwrap_or_default();
-            let report = vault
-                .recluster_topics_with_config(&mappings, Some(&cfg), |_| {})
+        "rename_stream" => {
+            let from = req_str(args, "from")?;
+            let to = req_str(args, "to")?;
+            let updated_notes = vault
+                .rename_stream(&from, &to)
                 .map_err(|e| e.to_string())?;
-            serde_json::to_value(report).map_err(|e| e.to_string())
+            Ok(json!({
+                "from": from,
+                "to": to,
+                "updated_notes": updated_notes
+            }))
         }
         "trash_note" => {
             let id = req_str(args, "id")?;
@@ -793,6 +804,25 @@ fn opt_str_vec(args: &Value, key: &str) -> Option<Vec<String>> {
             .filter_map(|x| x.as_str().map(|s| s.to_string()))
             .collect()
     })
+}
+
+/// 单流归一化读取：优先读 `topic`，向后兼容旧参数 `topics`（仅取首个非空主瀑布流）
+fn opt_single_topic(args: &Value) -> Option<String> {
+    if let Some(t) = opt_str(args, "topic") {
+        let clean = t.trim().trim_start_matches('#').trim();
+        if !clean.is_empty() {
+            return Some(clean.to_string());
+        }
+    }
+    if let Some(ts) = opt_str_vec(args, "topics") {
+        for raw in ts {
+            let clean = raw.trim().trim_start_matches('#').trim();
+            if !clean.is_empty() {
+                return Some(clean.to_string());
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

@@ -1,18 +1,19 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone};
 use rusqlite::{params, params_from_iter, types::Value, Connection, OpenFlags, OptionalExtension};
 
 use crate::embedder::{
     decode_vector_le, dot_product, encode_vector_le, l2_normalize, rrf_fuse, Embedder,
 };
-use crate::error::Result;
+use crate::error::{MoteError, Result};
 use crate::model::{
-    ListNotesFilter, MatchKind, NoteMeta, NoteSummary, RelatedNote, RelatedNotesResult, SearchHit,
-    SearchMode, SearchQuery, StreamCard, StreamPage, StreamQuery, TaxonomyOverview, TimelineMonth,
-    TitleSource, TopicInfo,
+    effective_topic_source, ListNotesFilter, MatchKind, NoteKind, NoteMeta, NoteSummary,
+    RelatedNote, RelatedNotesResult, SearchHit, SearchMode, SearchQuery, StreamCard,
+    StreamExplorerData, StreamExplorerNode, StreamPage, StreamQuery, TaxonomyOverview,
+    TimelineElevationPoint, TimelineMonth, TitleSource, TopicInfo, TopicSource,
 };
 use crate::organize::{is_placeholder_topic, truncate_chars};
 use crate::storage::sha256_hex;
@@ -28,6 +29,42 @@ fn vector_cache_load_lock() -> &'static Mutex<()> {
 const MAX_AUX_VECTOR_CACHE_ENTRIES: usize = 4096;
 const MAX_FTS_QUERY_TOKENS: usize = 32;
 const MAX_INCREMENTAL_VEC_REV_GAP: i64 = 256;
+
+#[inline]
+fn is_user_managed_topic(
+    topic: &str,
+    topic_sources: &BTreeMap<String, TopicSource>,
+    topics_locked: bool,
+) -> i64 {
+    matches!(
+        effective_topic_source(topic, topic_sources, topics_locked),
+        TopicSource::Manual | TopicSource::Imported
+    ) as i64
+}
+
+/// 老文件分类体检所需的单篇活跃笔记轻量元数据行（零磁盘读，含 `has_audio` 防录音误归随手记）
+#[derive(Debug, Clone)]
+pub struct AuditNoteRow {
+    pub id: String,
+    pub title: String,
+    pub summary: String,
+    pub excerpt: String,
+    pub topics: Vec<String>,
+    pub topic_sources: BTreeMap<String, TopicSource>,
+    pub topics_locked: bool,
+    pub has_audio: bool,
+}
+
+/// 批量改流单事务同步 SQLite 索引的入参（同步更新 `topics_json`、`topic_sources_json` 与 `note_topics.is_user_src`）
+#[derive(Debug, Clone)]
+pub struct NoteTopicBatchUpdate {
+    pub id: String,
+    pub topics: Vec<String>,
+    pub topic_sources: BTreeMap<String, TopicSource>,
+    pub topics_locked: bool,
+    pub version: u64,
+    pub content_hash: String,
+}
 
 /// 向量缓存行级元数据位标志（用于语义/混合检索零 SQL 回表位过滤）：
 pub const NOTE_FLAG_IMAGE: u8 = 1 << 0;
@@ -72,6 +109,10 @@ pub struct VectorMatrixCache {
     pub aux_vectors: HashMap<(String, String), (String, Vec<f32>)>,
     /// 行级特征位标志（image/code/todo/link/audio）
     flags_by_row: Vec<u8>,
+    /// 行级笔记形态（用于 note_kind 零 SQL 过滤）
+    note_kind_by_row: Vec<NoteKind>,
+    /// 行级创建毫秒时间戳（用于相关笔记时间相邻加权）
+    created_at_ms_by_row: Vec<i64>,
     /// 行级更新毫秒时间戳（用于 since/until 零 SQL 过滤）
     updated_at_ms_by_row: Vec<i64>,
     /// 行级小写标签列表（用于 tag 零 SQL 过滤）
@@ -91,6 +132,8 @@ impl VectorMatrixCache {
         self.topics_by_row.clear();
         self.locked_by_row.clear();
         self.flags_by_row.clear();
+        self.note_kind_by_row.clear();
+        self.created_at_ms_by_row.clear();
         self.updated_at_ms_by_row.clear();
         self.tags_lc_by_row.clear();
         self.centroids.clear();
@@ -104,12 +147,16 @@ impl VectorMatrixCache {
         &mut self,
         topics: &[String],
         vec: &[f32],
+        locked: bool,
         add: bool,
         affected: &mut HashSet<String>,
     ) {
         if self.dims == 0 || vec.len() != self.dims || topics.is_empty() {
             return;
         }
+        // 用户显式锁定的黄金样板笔记在流质心中占 3x 权重，防止少量噪声拉偏健康流中心
+        let weight: usize = if locked { 3 } else { 1 };
+        let wf = weight as f32;
         for topic in topics {
             if topic.is_empty() {
                 continue;
@@ -120,18 +167,18 @@ impl VectorMatrixCache {
                     .entry(topic.clone())
                     .or_insert_with(|| (vec![0.0f32; self.dims], 0));
                 for (acc, &v) in entry.0.iter_mut().zip(vec.iter()) {
-                    *acc += v;
+                    *acc += v * wf;
                 }
-                entry.1 += 1;
+                entry.1 += weight;
                 affected.insert(topic.clone());
             } else if let Some(entry) = self.centroid_sums.get_mut(topic) {
-                if entry.1 <= 1 {
+                if entry.1 <= weight {
                     self.centroid_sums.remove(topic);
                 } else {
                     for (acc, &v) in entry.0.iter_mut().zip(vec.iter()) {
-                        *acc -= v;
+                        *acc -= v * wf;
                     }
-                    entry.1 -= 1;
+                    entry.1 -= weight;
                 }
                 affected.insert(topic.clone());
             }
@@ -160,10 +207,6 @@ impl VectorMatrixCache {
         self.centroids_arc = Arc::new(self.centroids.clone());
     }
 
-    pub fn upsert_row(&mut self, id: &str, vec: &[f32], topics: Vec<String>, locked: bool) {
-        self.upsert_row_full(id, vec, topics, locked, 0, 0, Vec::new());
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_row_full(
         &mut self,
@@ -172,6 +215,8 @@ impl VectorMatrixCache {
         topics: Vec<String>,
         locked: bool,
         flags: u8,
+        note_kind: NoteKind,
+        created_at_ms: i64,
         updated_at_ms: i64,
         tags_lc: Vec<String>,
     ) {
@@ -195,14 +240,21 @@ impl VectorMatrixCache {
             let start = row * self.dims;
             if incremental {
                 let old_topics = self.topics_by_row[row].clone();
+                let old_locked = self.locked_by_row[row];
                 let old_vec = self.data[start..start + self.dims].to_vec();
-                self.apply_centroid_delta(&old_topics, &old_vec, false, &mut affected);
+                self.apply_centroid_delta(&old_topics, &old_vec, old_locked, false, &mut affected);
             }
             self.data[start..start + self.dims].copy_from_slice(vec);
             self.topics_by_row[row] = topics.clone();
             self.locked_by_row[row] = locked;
             if row < self.flags_by_row.len() {
                 self.flags_by_row[row] = flags;
+            }
+            if row < self.note_kind_by_row.len() {
+                self.note_kind_by_row[row] = note_kind;
+            }
+            if row < self.created_at_ms_by_row.len() {
+                self.created_at_ms_by_row[row] = created_at_ms;
             }
             if row < self.updated_at_ms_by_row.len() {
                 self.updated_at_ms_by_row[row] = updated_at_ms;
@@ -211,7 +263,7 @@ impl VectorMatrixCache {
                 self.tags_lc_by_row[row] = tags_lc;
             }
             if incremental {
-                self.apply_centroid_delta(&topics, vec, true, &mut affected);
+                self.apply_centroid_delta(&topics, vec, locked, true, &mut affected);
                 self.refresh_affected_centroids(&affected);
             }
         } else {
@@ -222,10 +274,12 @@ impl VectorMatrixCache {
             self.topics_by_row.push(topics.clone());
             self.locked_by_row.push(locked);
             self.flags_by_row.push(flags);
+            self.note_kind_by_row.push(note_kind);
+            self.created_at_ms_by_row.push(created_at_ms);
             self.updated_at_ms_by_row.push(updated_at_ms);
             self.tags_lc_by_row.push(tags_lc);
             if incremental {
-                self.apply_centroid_delta(&topics, vec, true, &mut affected);
+                self.apply_centroid_delta(&topics, vec, locked, true, &mut affected);
                 self.refresh_affected_centroids(&affected);
             }
         }
@@ -242,8 +296,9 @@ impl VectorMatrixCache {
         let mut affected = HashSet::new();
         if incremental {
             let old_topics = self.topics_by_row[row].clone();
+            let old_locked = self.locked_by_row[row];
             let old_vec = self.data[row * self.dims..(row + 1) * self.dims].to_vec();
-            self.apply_centroid_delta(&old_topics, &old_vec, false, &mut affected);
+            self.apply_centroid_delta(&old_topics, &old_vec, old_locked, false, &mut affected);
         }
 
         let last_row = self.ids.len() - 1;
@@ -259,6 +314,12 @@ impl VectorMatrixCache {
             if last_row < self.flags_by_row.len() {
                 self.flags_by_row.swap(row, last_row);
             }
+            if last_row < self.note_kind_by_row.len() {
+                self.note_kind_by_row.swap(row, last_row);
+            }
+            if last_row < self.created_at_ms_by_row.len() {
+                self.created_at_ms_by_row.swap(row, last_row);
+            }
             if last_row < self.updated_at_ms_by_row.len() {
                 self.updated_at_ms_by_row.swap(row, last_row);
             }
@@ -271,6 +332,8 @@ impl VectorMatrixCache {
         self.topics_by_row.pop();
         self.locked_by_row.pop();
         self.flags_by_row.pop();
+        self.note_kind_by_row.pop();
+        self.created_at_ms_by_row.pop();
         self.updated_at_ms_by_row.pop();
         self.tags_lc_by_row.pop();
         self.data.truncate(self.ids.len() * self.dims);
@@ -303,6 +366,16 @@ impl VectorMatrixCache {
                 return false;
             }
         }
+        if let Some(kind) = q.note_kind {
+            let row_kind = self
+                .note_kind_by_row
+                .get(row)
+                .copied()
+                .unwrap_or(NoteKind::Note);
+            if row_kind != kind {
+                return false;
+            }
+        }
         if let Some(since) = q.since {
             let ms = self.updated_at_ms_by_row.get(row).copied().unwrap_or(0);
             if ms < since.timestamp_millis() {
@@ -319,7 +392,14 @@ impl VectorMatrixCache {
             return false;
         }
         if let Some(ref topic) = q.topic {
-            if !self.topics_by_row[row].iter().any(|t| t == topic) {
+            let clean = topic.trim();
+            if !clean.is_empty() && !self.topics_by_row[row].iter().any(|t| t == clean) {
+                return false;
+            }
+        }
+        for topic in &q.topics {
+            let clean = topic.trim();
+            if !clean.is_empty() && !self.topics_by_row[row].iter().any(|t| t == clean) {
                 return false;
             }
         }
@@ -356,11 +436,28 @@ impl VectorMatrixCache {
                 return false;
             }
         }
+        if let Some(kind) = q.note_kind {
+            let row_kind = self
+                .note_kind_by_row
+                .get(row)
+                .copied()
+                .unwrap_or(NoteKind::Note);
+            if row_kind != kind {
+                return false;
+            }
+        }
         if q.uncategorized_only && !self.topics_by_row[row].is_empty() {
             return false;
         }
         if let Some(ref topic) = q.topic {
-            if !self.topics_by_row[row].iter().any(|t| t == topic) {
+            let clean = topic.trim();
+            if !clean.is_empty() && !self.topics_by_row[row].iter().any(|t| t == clean) {
+                return false;
+            }
+        }
+        for topic in &q.topics {
+            let clean = topic.trim();
+            if !clean.is_empty() && !self.topics_by_row[row].iter().any(|t| t == clean) {
                 return false;
             }
         }
@@ -380,21 +477,55 @@ impl VectorMatrixCache {
         }
         if let Some(&row) = self.id_to_row.get(id) {
             let topics_changed = self.topics_by_row[row] != topics;
-            if topics_changed && !self.centroids_dirty {
+            let locked_changed = self.locked_by_row[row] != locked;
+            if (topics_changed || locked_changed) && !self.centroids_dirty {
                 let mut affected = HashSet::new();
                 let old_topics = self.topics_by_row[row].clone();
+                let old_locked = self.locked_by_row[row];
                 let row_vec = self.data[row * self.dims..(row + 1) * self.dims].to_vec();
-                self.apply_centroid_delta(&old_topics, &row_vec, false, &mut affected);
+                self.apply_centroid_delta(&old_topics, &row_vec, old_locked, false, &mut affected);
                 self.topics_by_row[row] = topics.clone();
-                self.apply_centroid_delta(&topics, &row_vec, true, &mut affected);
+                self.locked_by_row[row] = locked;
+                self.apply_centroid_delta(&topics, &row_vec, locked, true, &mut affected);
                 self.refresh_affected_centroids(&affected);
             } else {
                 self.topics_by_row[row] = topics;
-                if topics_changed {
+                self.locked_by_row[row] = locked;
+                if topics_changed || locked_changed {
                     self.centroids_dirty = true;
                 }
             }
-            self.locked_by_row[row] = locked;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_row_meta_full(
+        &mut self,
+        id: &str,
+        topics: Vec<String>,
+        locked: bool,
+        flags: u8,
+        note_kind: NoteKind,
+        updated_at_ms: i64,
+        tags_lc: Vec<String>,
+    ) {
+        self.update_row_meta(id, topics, locked);
+        if !self.loaded {
+            return;
+        }
+        if let Some(&row) = self.id_to_row.get(id) {
+            if row < self.flags_by_row.len() {
+                self.flags_by_row[row] = flags;
+            }
+            if row < self.note_kind_by_row.len() {
+                self.note_kind_by_row[row] = note_kind;
+            }
+            if row < self.updated_at_ms_by_row.len() {
+                self.updated_at_ms_by_row[row] = updated_at_ms;
+            }
+            if row < self.tags_lc_by_row.len() {
+                self.tags_lc_by_row[row] = tags_lc;
+            }
         }
     }
 
@@ -403,11 +534,11 @@ impl VectorMatrixCache {
             return;
         }
         if let Some(&row) = self.id_to_row.get(id) {
-            if self.topics_by_row[row] != topics {
+            if self.topics_by_row[row] != topics || self.locked_by_row[row] != locked {
                 self.topics_by_row[row] = topics;
+                self.locked_by_row[row] = locked;
                 self.centroids_dirty = true;
             }
-            self.locked_by_row[row] = locked;
         }
     }
 
@@ -430,6 +561,12 @@ impl VectorMatrixCache {
             if topics.is_empty() {
                 continue;
             }
+            let weight: usize = if self.locked_by_row.get(row).copied().unwrap_or(false) {
+                3
+            } else {
+                1
+            };
+            let wf = weight as f32;
             let row_vec = &self.data[row * dims..(row + 1) * dims];
             for topic in topics {
                 if topic.is_empty() {
@@ -439,9 +576,9 @@ impl VectorMatrixCache {
                     .entry(topic.clone())
                     .or_insert_with(|| (vec![0.0f32; dims], 0));
                 for (acc, &v) in entry.0.iter_mut().zip(row_vec.iter()) {
-                    *acc += v;
+                    *acc += v * wf;
                 }
-                entry.1 += 1;
+                entry.1 += weight;
             }
         }
 
@@ -464,6 +601,55 @@ impl VectorMatrixCache {
 }
 
 pub type SharedVectorCache = Arc<RwLock<VectorMatrixCache>>;
+
+/// 经验分布自适应相似度阈值校准结果
+#[derive(Debug, Clone, Copy)]
+pub struct SimilarityCalibration {
+    /// 强置信归入/新归类门槛（高于背景 p95 明显间隔）
+    pub assign_threshold: f64,
+    /// 老文件健康留存（Stay）门槛（宽松保护已匹配老文件）
+    pub stay_threshold: f64,
+    /// 明显错配（Suspect）警戒线（低于此值且无文本提及判为疑似错配）
+    pub suspect_threshold: f64,
+    /// Top1 领先 Top2 的显著优势间隔
+    pub margin: f64,
+    pub bg_mean: f64,
+    pub bg_p95: f64,
+}
+
+impl SimilarityCalibration {
+    pub fn default_for(is_dense: bool) -> Self {
+        if is_dense {
+            Self {
+                assign_threshold: 0.54,
+                stay_threshold: 0.38,
+                suspect_threshold: 0.28,
+                margin: 0.08,
+                bg_mean: 0.25,
+                bg_p95: 0.45,
+            }
+        } else {
+            Self {
+                assign_threshold: 0.22,
+                stay_threshold: 0.12,
+                suspect_threshold: 0.07,
+                margin: 0.06,
+                bg_mean: 0.05,
+                bg_p95: 0.15,
+            }
+        }
+    }
+}
+
+/// 全部活跃笔记向量矩阵快照（含锁定与未锁定）
+#[derive(Debug, Clone)]
+pub struct ActiveVectorSnapshot {
+    pub ids: Vec<String>,
+    pub topics_by_row: Vec<Vec<String>>,
+    pub locked_by_row: Vec<bool>,
+    pub data: Vec<f32>,
+    pub dims: usize,
+}
 
 pub fn new_shared_vector_cache() -> SharedVectorCache {
     Arc::new(RwLock::new(VectorMatrixCache::default()))
@@ -521,10 +707,11 @@ pub fn build_embed_text(meta: &NoteMeta, body: &str, transcript_text: &str) -> S
     } else {
         transcript_text.chars().take(1500).collect()
     };
+    let meta_terms: Vec<&str> = meta.tags.iter().map(String::as_str).collect();
     format!(
         "{}\n{}\n{}\n{}",
         title_part,
-        meta.tags.join(" "),
+        meta_terms.join(" "),
         body,
         transcript_excerpt
     )
@@ -613,6 +800,7 @@ impl IndexDb {
                 version INTEGER NOT NULL,
                 topics_json TEXT NOT NULL,
                 topics_locked INTEGER NOT NULL DEFAULT 0,
+                topic_sources_json TEXT NOT NULL DEFAULT '{}',
                 tags_json TEXT NOT NULL,
                 has_image INTEGER NOT NULL DEFAULT 0,
                 has_code INTEGER NOT NULL DEFAULT 0,
@@ -620,6 +808,7 @@ impl IndexDb {
                 has_link INTEGER NOT NULL DEFAULT 0,
                 has_audio INTEGER NOT NULL DEFAULT 0,
                 recording_count INTEGER NOT NULL DEFAULT 0,
+                note_kind TEXT NOT NULL DEFAULT 'note',
                 body_raw TEXT NOT NULL,
                 transcript_text TEXT NOT NULL DEFAULT '',
                 content_hash TEXT NOT NULL,
@@ -634,6 +823,7 @@ impl IndexDb {
                 created_at_ms INTEGER NOT NULL DEFAULT 0,
                 in_trash INTEGER NOT NULL DEFAULT 0,
                 flags INTEGER NOT NULL DEFAULT 0,
+                is_user_src INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (topic, note_id),
                 FOREIGN KEY(note_id) REFERENCES notes_meta(id) ON DELETE CASCADE
             );
@@ -692,10 +882,12 @@ impl IndexDb {
             INSERT OR IGNORE INTO index_meta (key, val) VALUES ('vec_rev', 1);
 
             CREATE TABLE IF NOT EXISTS vec_changelog (
-                rev INTEGER PRIMARY KEY,
+                rev INTEGER NOT NULL,
                 note_id TEXT NOT NULL,
-                op TEXT NOT NULL
+                op TEXT NOT NULL,
+                PRIMARY KEY (rev, note_id)
             );
+            CREATE INDEX IF NOT EXISTS idx_vec_changelog_rev ON vec_changelog(rev);
             ",
         )?;
         self.migrate_schema()?;
@@ -838,77 +1030,29 @@ impl IndexDb {
             ",
         )?;
 
-        // 回填 note_topics 与 note_tags 关联表（仅老库迁移一次）
-        let assoc_migrated: i64 = self
-            .conn
-            .query_row(
-                "SELECT val FROM index_meta WHERE key = 'assoc_migrated'",
+        if !cols.contains("note_kind") {
+            self.conn.execute(
+                "ALTER TABLE notes_meta ADD COLUMN note_kind TEXT NOT NULL DEFAULT 'note'",
                 [],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or(0);
-
-        if assoc_migrated == 0 {
-            let meta_count: i64 =
-                self.conn
-                    .query_row("SELECT COUNT(*) FROM notes_meta", [], |r| r.get(0))?;
-            if meta_count > 0 {
-                let rows: Vec<(String, String, String)> = {
-                    let mut s = self
-                        .conn
-                        .prepare("SELECT id, topics_json, tags_json FROM notes_meta")?;
-                    let iter = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-                    iter.filter_map(|r| r.ok()).collect()
-                };
-                self.conn.execute_batch("BEGIN IMMEDIATE;")?;
-                let tx_res = (|| -> Result<()> {
-                    let mut ins_topic = self.conn.prepare(
-                        "INSERT OR IGNORE INTO note_topics (note_id, topic) VALUES (?1, ?2)",
-                    )?;
-                    let mut ins_tag = self.conn.prepare(
-                        "INSERT OR IGNORE INTO note_tags (note_id, tag_lc, tag_raw) VALUES (?1, ?2, ?3)",
-                    )?;
-                    for (id, topics_json, tags_json) in rows {
-                        let topics: Vec<String> =
-                            serde_json::from_str(&topics_json).unwrap_or_default();
-                        for topic in topics {
-                            let t = topic.trim();
-                            if !t.is_empty() {
-                                ins_topic.execute(params![id, t])?;
-                            }
-                        }
-                        let tags: Vec<String> =
-                            serde_json::from_str(&tags_json).unwrap_or_default();
-                        for tag in tags {
-                            let t = tag.trim();
-                            if !t.is_empty() {
-                                ins_tag.execute(params![id, t.to_lowercase(), t])?;
-                            }
-                        }
-                    }
-                    self.conn.execute(
-                        "INSERT OR REPLACE INTO index_meta (key, val) VALUES ('assoc_migrated', 1)",
-                        [],
-                    )?;
-                    Ok(())
-                })();
-                match tx_res {
-                    Ok(()) => self.conn.execute_batch("COMMIT;")?,
-                    Err(e) => {
-                        let _ = self.conn.execute_batch("ROLLBACK;");
-                        return Err(e);
-                    }
-                }
-            } else {
-                self.conn.execute(
-                    "INSERT OR REPLACE INTO index_meta (key, val) VALUES ('assoc_migrated', 1)",
-                    [],
-                )?;
-            }
+            )?;
         }
+        if !cols.contains("topic_sources_json") {
+            self.conn.execute(
+                "ALTER TABLE notes_meta ADD COLUMN topic_sources_json TEXT NOT NULL DEFAULT '{}'",
+                [],
+            )?;
+        }
+        self.conn.execute_batch(
+            "
+            DROP TABLE IF EXISTS note_entities;
+            DROP INDEX IF EXISTS idx_notes_has_pending_entities;
+            CREATE INDEX IF NOT EXISTS idx_notes_note_kind
+                ON notes_meta(in_trash, note_kind, created_at_ms DESC, id DESC);
+            ",
+        )?;
 
-        // note_topics 反范式覆盖列迁移（让 topic + feature 过滤分页与 COUNT(*) 直接走覆盖索引，无需回表扫万行）
+        // note_topics 反范式覆盖列迁移（确保 created_at_ms / in_trash / flags / is_user_src 完整且幂等）
+        let mut need_nt_backfill = false;
         {
             let mut stmt_nt = self.conn.prepare("PRAGMA table_info(note_topics)")?;
             let nt_cols: HashSet<String> = stmt_nt
@@ -917,7 +1061,6 @@ impl IndexDb {
                 .collect();
             drop(stmt_nt);
 
-            let mut need_nt_backfill = false;
             if !nt_cols.contains("created_at_ms") {
                 self.conn.execute(
                     "ALTER TABLE note_topics ADD COLUMN created_at_ms INTEGER NOT NULL DEFAULT 0",
@@ -939,14 +1082,12 @@ impl IndexDb {
                 )?;
                 need_nt_backfill = true;
             }
-            if need_nt_backfill {
+            if !nt_cols.contains("is_user_src") {
                 self.conn.execute(
-                    "UPDATE note_topics
-                     SET created_at_ms = COALESCE((SELECT m.created_at_ms FROM notes_meta m WHERE m.id = note_topics.note_id), 0),
-                         in_trash = COALESCE((SELECT m.in_trash FROM notes_meta m WHERE m.id = note_topics.note_id), 0),
-                         flags = COALESCE((SELECT (m.has_image | (m.has_code << 1) | (m.has_todo << 2) | (m.has_link << 3) | (m.has_audio << 4)) FROM notes_meta m WHERE m.id = note_topics.note_id), 0)",
+                    "ALTER TABLE note_topics ADD COLUMN is_user_src INTEGER NOT NULL DEFAULT 0",
                     [],
                 )?;
+                need_nt_backfill = true;
             }
             self.conn.execute_batch(
                 "
@@ -954,6 +1095,226 @@ impl IndexDb {
                     ON note_topics(topic, in_trash, created_at_ms DESC, note_id DESC, flags);
                 ",
             )?;
+        }
+
+        // 回填 note_topics 与 note_tags 关联表（老库首次迁移时一并写齐反范式覆盖列，彻底消除全 0 覆盖列缺陷）
+        let assoc_migrated: i64 = self
+            .conn
+            .query_row(
+                "SELECT val FROM index_meta WHERE key = 'assoc_migrated'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+
+        if assoc_migrated == 0 {
+            let meta_count: i64 =
+                self.conn
+                    .query_row("SELECT COUNT(*) FROM notes_meta", [], |r| r.get(0))?;
+            if meta_count > 0 {
+                let rows: Vec<(String, String, String, String, i64, i64, i64, i64)> = {
+                    let mut s = self.conn.prepare(
+                        "SELECT id, topics_json, topic_sources_json, tags_json,
+                                created_at_ms, in_trash, topics_locked,
+                                (has_image | (has_code << 1) | (has_todo << 2) | (has_link << 3) | (has_audio << 4))
+                         FROM notes_meta",
+                    )?;
+                    let iter = s.query_map([], |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                        ))
+                    })?;
+                    iter.filter_map(|r| r.ok()).collect()
+                };
+                self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+                let tx_res = (|| -> Result<()> {
+                    let mut ins_topic = self.conn.prepare(
+                        "INSERT OR IGNORE INTO note_topics
+                         (note_id, topic, created_at_ms, in_trash, flags, is_user_src)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    )?;
+                    let mut ins_tag = self.conn.prepare(
+                        "INSERT OR IGNORE INTO note_tags (note_id, tag_lc, tag_raw) VALUES (?1, ?2, ?3)",
+                    )?;
+                    for (
+                        id,
+                        topics_json,
+                        topic_sources_json,
+                        tags_json,
+                        created_at_ms,
+                        in_trash,
+                        topics_locked,
+                        flags,
+                    ) in rows
+                    {
+                        let topics: Vec<String> =
+                            serde_json::from_str(&topics_json).unwrap_or_default();
+                        let topic_sources: BTreeMap<String, TopicSource> =
+                            serde_json::from_str(&topic_sources_json).unwrap_or_default();
+                        let locked = topics_locked != 0;
+                        for topic in topics {
+                            let t = topic.trim();
+                            if !t.is_empty() {
+                                let is_user = is_user_managed_topic(t, &topic_sources, locked);
+                                ins_topic.execute(params![
+                                    id,
+                                    t,
+                                    created_at_ms,
+                                    in_trash,
+                                    flags,
+                                    is_user
+                                ])?;
+                            }
+                        }
+                        let tags: Vec<String> =
+                            serde_json::from_str(&tags_json).unwrap_or_default();
+                        for tag in tags {
+                            let t = tag.trim();
+                            if !t.is_empty() {
+                                ins_tag.execute(params![id, t.to_lowercase(), t])?;
+                            }
+                        }
+                    }
+                    self.conn.execute(
+                        "INSERT OR REPLACE INTO index_meta (key, val) VALUES ('assoc_migrated', 1)",
+                        [],
+                    )?;
+                    self.conn.execute(
+                        "INSERT OR REPLACE INTO index_meta (key, val) VALUES ('nt_denorm_v2', 1)",
+                        [],
+                    )?;
+                    Ok(())
+                })();
+                match tx_res {
+                    Ok(()) => self.conn.execute_batch("COMMIT;")?,
+                    Err(e) => {
+                        let _ = self.conn.execute_batch("ROLLBACK;");
+                        return Err(e);
+                    }
+                }
+            } else {
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO index_meta (key, val) VALUES ('assoc_migrated', 1)",
+                    [],
+                )?;
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO index_meta (key, val) VALUES ('nt_denorm_v2', 1)",
+                    [],
+                )?;
+            }
+        }
+
+        // 幂等回填旧库 note_topics 覆盖列（含 Rust 层安全解析 topic_sources_json 写入 is_user_src，彻底避免 json_extract 崩溃）
+        let nt_denorm_v2: i64 = self
+            .conn
+            .query_row(
+                "SELECT val FROM index_meta WHERE key = 'nt_denorm_v2'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        if need_nt_backfill || nt_denorm_v2 == 0 {
+            let nt_count: i64 =
+                self.conn
+                    .query_row("SELECT COUNT(*) FROM note_topics", [], |r| r.get(0))?;
+            if nt_count > 0 {
+                let rows_src: Vec<(String, String, i64, String)> = {
+                    let mut s = self.conn.prepare(
+                        "SELECT nt.note_id, nt.topic, m.topics_locked, m.topic_sources_json
+                         FROM note_topics nt
+                         JOIN notes_meta m ON m.id = nt.note_id",
+                    )?;
+                    let iter = s.query_map([], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    })?;
+                    iter.filter_map(|r| r.ok()).collect()
+                };
+                self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+                let tx_res = (|| -> Result<()> {
+                    self.conn.execute(
+                        "UPDATE note_topics
+                         SET created_at_ms = COALESCE((SELECT m.created_at_ms FROM notes_meta m WHERE m.id = note_topics.note_id), 0),
+                             in_trash = COALESCE((SELECT m.in_trash FROM notes_meta m WHERE m.id = note_topics.note_id), 0),
+                             flags = COALESCE((SELECT (m.has_image | (m.has_code << 1) | (m.has_todo << 2) | (m.has_link << 3) | (m.has_audio << 4)) FROM notes_meta m WHERE m.id = note_topics.note_id), 0)",
+                        [],
+                    )?;
+                    let mut upd_src = self.conn.prepare(
+                        "UPDATE note_topics SET is_user_src = ?3 WHERE note_id = ?1 AND topic = ?2",
+                    )?;
+                    let mut parsed_cache: HashMap<String, BTreeMap<String, TopicSource>> =
+                        HashMap::new();
+                    for (note_id, topic, locked_i, sources_json) in rows_src {
+                        let sources = parsed_cache.entry(note_id.clone()).or_insert_with(|| {
+                            serde_json::from_str(&sources_json).unwrap_or_default()
+                        });
+                        let is_user = is_user_managed_topic(&topic, sources, locked_i != 0);
+                        upd_src.execute(params![note_id, topic, is_user])?;
+                    }
+                    self.conn.execute(
+                        "INSERT OR REPLACE INTO index_meta (key, val) VALUES ('nt_denorm_v2', 1)",
+                        [],
+                    )?;
+                    Ok(())
+                })();
+                match tx_res {
+                    Ok(()) => self.conn.execute_batch("COMMIT;")?,
+                    Err(e) => {
+                        let _ = self.conn.execute_batch("ROLLBACK;");
+                        return Err(e);
+                    }
+                }
+            } else {
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO index_meta (key, val) VALUES ('nt_denorm_v2', 1)",
+                    [],
+                )?;
+            }
+        }
+
+        // vec_changelog v2 幂等迁移：升级为复合主键 (rev, note_id)，彻底消除批量更新同 rev 覆盖丢变更
+        let vec_changelog_v2: i64 = self
+            .conn
+            .query_row(
+                "SELECT val FROM index_meta WHERE key = 'vec_changelog_v2'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        if vec_changelog_v2 == 0 {
+            self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+            let tx_res = (|| -> Result<()> {
+                self.conn.execute_batch(
+                    "
+                    DROP TABLE IF EXISTS vec_changelog;
+                    CREATE TABLE vec_changelog (
+                        rev INTEGER NOT NULL,
+                        note_id TEXT NOT NULL,
+                        op TEXT NOT NULL,
+                        PRIMARY KEY (rev, note_id)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_vec_changelog_rev ON vec_changelog(rev);
+                    INSERT OR REPLACE INTO index_meta (key, val) VALUES ('vec_changelog_v2', 1);
+                    ",
+                )?;
+                Ok(())
+            })();
+            match tx_res {
+                Ok(()) => self.conn.execute_batch("COMMIT;")?,
+                Err(e) => {
+                    let _ = self.conn.execute_batch("ROLLBACK;");
+                    return Err(e);
+                }
+            }
         }
 
         // FTS v2 迁移：将 notes_fts / notes_topics_fts / notes_trigram 严格对齐到 notes_meta.rowid（仅老库执行一次）
@@ -1202,12 +1563,22 @@ impl IndexDb {
 
                     let mut latest_rows: HashMap<
                         String,
-                        (Vec<String>, bool, u8, i64, Vec<String>, Option<Vec<f32>>),
+                        (
+                            Vec<String>,
+                            bool,
+                            u8,
+                            NoteKind,
+                            i64,
+                            i64,
+                            Vec<String>,
+                            Option<Vec<f32>>,
+                        ),
                     > = HashMap::with_capacity(touched_ids.len());
                     let mut fetch_stmt = self.conn.prepare_cached(
                         "SELECT m.topics_json, m.topics_locked, m.in_trash,
                                 m.has_image, m.has_code, m.has_todo, m.has_link, m.has_audio,
-                                m.updated_at_ms, m.tags_json, e.vector
+                                m.note_kind,
+                                m.created_at_ms, m.updated_at_ms, m.tags_json, e.vector
                          FROM notes_meta m
                          LEFT JOIN note_embeddings e ON e.note_id = m.id AND e.model_id = ?2
                          WHERE m.id = ?1",
@@ -1225,14 +1596,19 @@ impl IndexDb {
                                     r.get::<_, i64>(6)? != 0,
                                     r.get::<_, i64>(7)? != 0,
                                 );
-                                let updated_at_ms: i64 = r.get(8)?;
-                                let tags_json: String = r.get(9)?;
-                                let blob_opt: Option<Vec<u8>> = r.get(10)?;
+                                let note_kind_str: String = r.get(8)?;
+                                let note_kind = NoteKind::from_str_lossy(&note_kind_str);
+                                let created_at_ms: i64 = r.get(9)?;
+                                let updated_at_ms: i64 = r.get(10)?;
+                                let tags_json: String = r.get(11)?;
+                                let blob_opt: Option<Vec<u8>> = r.get(12)?;
                                 Ok((
                                     topics_json,
                                     locked != 0,
                                     in_trash != 0,
                                     flags,
+                                    note_kind,
+                                    created_at_ms,
                                     updated_at_ms,
                                     tags_json,
                                     blob_opt,
@@ -1244,6 +1620,8 @@ impl IndexDb {
                             locked,
                             in_trash,
                             flags,
+                            note_kind,
+                            created_at_ms,
                             updated_at_ms,
                             tags_json,
                             blob_opt,
@@ -1261,7 +1639,16 @@ impl IndexDb {
                                 let vec_opt = blob_opt.map(|b| decode_vector_le(&b));
                                 latest_rows.insert(
                                     nid.clone(),
-                                    (topics, locked, flags, updated_at_ms, tags_lc, vec_opt),
+                                    (
+                                        topics,
+                                        locked,
+                                        flags,
+                                        note_kind,
+                                        created_at_ms,
+                                        updated_at_ms,
+                                        tags_lc,
+                                        vec_opt,
+                                    ),
                                 );
                             }
                         }
@@ -1270,8 +1657,16 @@ impl IndexDb {
                     let mut guard = self.vector_cache.write().unwrap_or_else(|e| e.into_inner());
                     if guard.loaded && guard.model_id == model_id && db_rev >= guard.db_rev {
                         for nid in touched_ids {
-                            if let Some((topics, locked, flags, updated_at_ms, tags_lc, Some(vec))) =
-                                latest_rows.remove(&nid)
+                            if let Some((
+                                topics,
+                                locked,
+                                flags,
+                                note_kind,
+                                created_at_ms,
+                                updated_at_ms,
+                                tags_lc,
+                                Some(vec),
+                            )) = latest_rows.remove(&nid)
                             {
                                 if !vec.is_empty() {
                                     guard.upsert_row_full(
@@ -1280,6 +1675,8 @@ impl IndexDb {
                                         topics,
                                         locked,
                                         flags,
+                                        note_kind,
+                                        created_at_ms,
                                         updated_at_ms,
                                         tags_lc,
                                     );
@@ -1313,7 +1710,8 @@ impl IndexDb {
                 "
                 SELECT m.id, m.topics_json, m.topics_locked, e.dims, e.vector,
                        m.has_image, m.has_code, m.has_todo, m.has_link, m.has_audio,
-                       m.updated_at_ms, m.tags_json
+                       m.note_kind,
+                       m.created_at_ms, m.updated_at_ms, m.tags_json
                 FROM notes_meta m
                 JOIN note_embeddings e ON e.note_id = m.id
                 WHERE m.in_trash = 0 AND e.model_id = ?1
@@ -1326,6 +1724,8 @@ impl IndexDb {
             let mut topics_by_row = Vec::with_capacity(est_rows);
             let mut locked_by_row = Vec::with_capacity(est_rows);
             let mut flags_by_row = Vec::with_capacity(est_rows);
+            let mut note_kind_by_row = Vec::with_capacity(est_rows);
+            let mut created_at_ms_by_row = Vec::with_capacity(est_rows);
             let mut updated_at_ms_by_row = Vec::with_capacity(est_rows);
             let mut tags_lc_by_row = Vec::with_capacity(est_rows);
             let mut matrix_dims = 0usize;
@@ -1361,8 +1761,11 @@ impl IndexDb {
                     row.get::<_, i64>(8)? != 0,
                     row.get::<_, i64>(9)? != 0,
                 );
-                let updated_at_ms: i64 = row.get(10)?;
-                let tags_json: String = row.get(11)?;
+                let note_kind_str: String = row.get(10)?;
+                let note_kind = NoteKind::from_str_lossy(&note_kind_str);
+                let created_at_ms: i64 = row.get(11)?;
+                let updated_at_ms: i64 = row.get(12)?;
+                let tags_json: String = row.get(13)?;
 
                 let row_idx = ids.len();
                 ids.push(id.clone());
@@ -1379,6 +1782,8 @@ impl IndexDb {
                 topics_by_row.push(topics);
                 locked_by_row.push(locked);
                 flags_by_row.push(flags);
+                note_kind_by_row.push(note_kind);
+                created_at_ms_by_row.push(created_at_ms);
                 updated_at_ms_by_row.push(updated_at_ms);
                 tags_lc_by_row.push(tags_lc);
             }
@@ -1394,6 +1799,8 @@ impl IndexDb {
                 guard.topics_by_row = topics_by_row;
                 guard.locked_by_row = locked_by_row;
                 guard.flags_by_row = flags_by_row;
+                guard.note_kind_by_row = note_kind_by_row;
+                guard.created_at_ms_by_row = created_at_ms_by_row;
                 guard.updated_at_ms_by_row = updated_at_ms_by_row;
                 guard.tags_lc_by_row = tags_lc_by_row;
                 guard.centroids.clear();
@@ -1494,6 +1901,7 @@ impl IndexDb {
         skip_embedding: bool,
     ) -> Result<()> {
         let topics_json = serde_json::to_string(&meta.topics)?;
+        let topic_sources_json = serde_json::to_string(&meta.topic_sources)?;
         let tags_json = serde_json::to_string(&meta.tags)?;
         let title_source = match meta.title_source {
             TitleSource::User => "user",
@@ -1507,6 +1915,7 @@ impl IndexDb {
         let deleted_at = meta.deleted_at.map(|d| d.to_rfc3339());
         let has_audio = meta.has_audio || !meta.recordings.is_empty();
         let recording_count = meta.recordings.len() as i64;
+        let note_kind_str = meta.note_kind.as_str();
         let note_flags = pack_note_flags(
             meta.has_image,
             meta.has_code,
@@ -1514,6 +1923,7 @@ impl IndexDb {
             meta.has_link,
             has_audio,
         );
+        let cache_flags = note_flags;
 
         // 向量计算与 FTS 分词均放在 SQLite 事务之外，最大限度缩短写锁持有时间
         let computed_vec: Option<Vec<f32>> = if in_trash || skip_embedding {
@@ -1557,15 +1967,17 @@ impl IndexDb {
                 INSERT INTO notes_meta (
                     id, title, title_source, summary, created_at, updated_at,
                     created_at_ms, updated_at_ms, created_ym, deleted_at,
-                    version, topics_json, topics_locked, tags_json,
+                    version, topics_json, topics_locked, topic_sources_json, tags_json,
                     has_image, has_code, has_todo, has_link, has_audio, recording_count,
+                    note_kind,
                     body_raw, transcript_text, content_hash, in_trash, last_touched_at, touch_count
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6,
                     ?7, ?8, ?9, ?10,
-                    ?11, ?12, ?13, ?14,
-                    ?15, ?16, ?17, ?18, ?19, ?20,
-                    ?21, ?22, ?23, ?24, ?25, 0
+                    ?11, ?12, ?13, ?14, ?15,
+                    ?16, ?17, ?18, ?19, ?20, ?21,
+                    ?22,
+                    ?23, ?24, ?25, ?26, ?27, 0
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     title = excluded.title,
@@ -1580,6 +1992,7 @@ impl IndexDb {
                     version = excluded.version,
                     topics_json = excluded.topics_json,
                     topics_locked = excluded.topics_locked,
+                    topic_sources_json = excluded.topic_sources_json,
                     tags_json = excluded.tags_json,
                     has_image = excluded.has_image,
                     has_code = excluded.has_code,
@@ -1587,6 +2000,7 @@ impl IndexDb {
                     has_link = excluded.has_link,
                     has_audio = excluded.has_audio,
                     recording_count = excluded.recording_count,
+                    note_kind = excluded.note_kind,
                     body_raw = excluded.body_raw,
                     transcript_text = excluded.transcript_text,
                     content_hash = excluded.content_hash,
@@ -1617,6 +2031,7 @@ impl IndexDb {
                 meta.version as i64,
                 topics_json,
                 meta.topics_locked as i64,
+                topic_sources_json,
                 tags_json,
                 meta.has_image as i64,
                 meta.has_code as i64,
@@ -1624,6 +2039,7 @@ impl IndexDb {
                 meta.has_link as i64,
                 has_audio as i64,
                 recording_count,
+                note_kind_str,
                 body,
                 transcript_text,
                 content_hash,
@@ -1657,18 +2073,21 @@ impl IndexDb {
             }
             {
                 let mut ins_topic = self.conn.prepare_cached(
-                    "INSERT OR IGNORE INTO note_topics (note_id, topic, created_at_ms, in_trash, flags)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    "INSERT OR IGNORE INTO note_topics (note_id, topic, created_at_ms, in_trash, flags, is_user_src)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 )?;
                 for topic in &meta.topics {
                     let t = topic.trim();
                     if !t.is_empty() {
+                        let is_user =
+                            is_user_managed_topic(t, &meta.topic_sources, meta.topics_locked);
                         ins_topic.execute(params![
                             meta.id,
                             t,
                             created_at_ms,
                             in_trash as i64,
-                            note_flags as i64
+                            note_flags as i64,
+                            is_user
                         ])?;
                     }
                 }
@@ -1764,12 +2183,23 @@ impl IndexDb {
                     vec,
                     meta.topics.clone(),
                     meta.topics_locked,
-                    note_flags,
+                    cache_flags,
+                    meta.note_kind,
+                    created_at_ms,
                     updated_at_ms,
                     tags_lc,
                 );
             } else if skip_embedding {
-                guard.update_row_meta(&meta.id, meta.topics.clone(), meta.topics_locked);
+                let tags_lc: Vec<String> = meta.tags.iter().map(|t| t.to_lowercase()).collect();
+                guard.update_row_meta_full(
+                    &meta.id,
+                    meta.topics.clone(),
+                    meta.topics_locked,
+                    cache_flags,
+                    meta.note_kind,
+                    updated_at_ms,
+                    tags_lc,
+                );
             } else {
                 guard.remove_row(&meta.id);
             }
@@ -1795,12 +2225,13 @@ impl IndexDb {
         let updated_str = updated_at.to_rfc3339();
 
         let (rev, meta_info) = self.run_in_immediate_tx(|| {
-            let meta_row: Option<(String, i64, i64, u8, i64, String)> = self
+            let meta_row: Option<(String, i64, i64, u8, NoteKind, i64, i64, String)> = self
                 .conn
                 .prepare_cached(
                     "SELECT topics_json, topics_locked, in_trash,
                             has_image, has_code, has_todo, has_link, has_audio,
-                            updated_at_ms, tags_json
+                            note_kind,
+                            created_at_ms, updated_at_ms, tags_json
                      FROM notes_meta WHERE id = ?1",
                 )?
                 .query_row(params![note_id], |r| {
@@ -1811,18 +2242,31 @@ impl IndexDb {
                         r.get::<_, i64>(6)? != 0,
                         r.get::<_, i64>(7)? != 0,
                     );
+                    let note_kind_str: String = r.get(8)?;
                     Ok((
                         r.get(0)?,
                         r.get(1)?,
                         r.get(2)?,
                         flags,
-                        r.get(8)?,
+                        NoteKind::from_str_lossy(&note_kind_str),
                         r.get(9)?,
+                        r.get(10)?,
+                        r.get(11)?,
                     ))
                 })
                 .optional()?;
 
-            let Some((topics_json, locked, in_trash, flags, updated_at_ms, tags_json)) = meta_row else {
+            let Some((
+                topics_json,
+                locked,
+                in_trash,
+                flags,
+                note_kind,
+                created_at_ms,
+                updated_at_ms,
+                tags_json,
+            )) = meta_row
+            else {
                 let rev = self.current_db_rev();
                 return Ok((rev, None));
             };
@@ -1830,7 +2274,16 @@ impl IndexDb {
                 let rev = self.current_db_rev();
                 return Ok((
                     rev,
-                    Some((topics_json, locked != 0, true, flags, updated_at_ms, tags_json)),
+                    Some((
+                        topics_json,
+                        locked != 0,
+                        true,
+                        flags,
+                        note_kind,
+                        created_at_ms,
+                        updated_at_ms,
+                        tags_json,
+                    )),
                 ));
             }
 
@@ -1857,11 +2310,30 @@ impl IndexDb {
             self.record_vec_changelog(rev, note_id, "U")?;
             Ok((
                 rev,
-                Some((topics_json, locked != 0, false, flags, updated_at_ms, tags_json)),
+                Some((
+                    topics_json,
+                    locked != 0,
+                    false,
+                    flags,
+                    note_kind,
+                    created_at_ms,
+                    updated_at_ms,
+                    tags_json,
+                )),
             ))
         })?;
 
-        if let Some((topics_json, locked, in_trash, flags, updated_at_ms, tags_json)) = meta_info {
+        if let Some((
+            topics_json,
+            locked,
+            in_trash,
+            flags,
+            note_kind,
+            created_at_ms,
+            updated_at_ms,
+            tags_json,
+        )) = meta_info
+        {
             if !in_trash {
                 let topics: Vec<String> =
                     serde_json::from_str(&topics_json).unwrap_or_default();
@@ -1878,6 +2350,8 @@ impl IndexDb {
                         topics,
                         locked,
                         flags,
+                        note_kind,
+                        created_at_ms,
                         updated_at_ms,
                         tags_lc,
                     );
@@ -1948,15 +2422,17 @@ impl IndexDb {
             INSERT INTO notes_meta (
                 id, title, title_source, summary, created_at, updated_at,
                 created_at_ms, updated_at_ms, created_ym, deleted_at,
-                version, topics_json, topics_locked, tags_json,
+                version, topics_json, topics_locked, topic_sources_json, tags_json,
                 has_image, has_code, has_todo, has_link, has_audio, recording_count,
+                note_kind,
                 body_raw, transcript_text, content_hash, in_trash, last_touched_at, touch_count
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9, ?10,
-                ?11, ?12, ?13, ?14,
-                ?15, ?16, ?17, ?18, ?19, ?20,
-                ?21, ?22, ?23, ?24, ?25, 0
+                ?11, ?12, ?13, ?14, ?15,
+                ?16, ?17, ?18, ?19, ?20, ?21,
+                ?22,
+                ?23, ?24, ?25, ?26, ?27, 0
             )
             ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
@@ -1971,6 +2447,7 @@ impl IndexDb {
                 version = excluded.version,
                 topics_json = excluded.topics_json,
                 topics_locked = excluded.topics_locked,
+                topic_sources_json = excluded.topic_sources_json,
                 tags_json = excluded.tags_json,
                 has_image = excluded.has_image,
                 has_code = excluded.has_code,
@@ -1978,6 +2455,7 @@ impl IndexDb {
                 has_link = excluded.has_link,
                 has_audio = excluded.has_audio,
                 recording_count = excluded.recording_count,
+                note_kind = excluded.note_kind,
                 body_raw = excluded.body_raw,
                 transcript_text = excluded.transcript_text,
                 content_hash = excluded.content_hash,
@@ -1991,8 +2469,8 @@ impl IndexDb {
             .conn
             .prepare_cached("DELETE FROM note_topics WHERE note_id = ?1")?;
         let mut stmt_ins_topic = self.conn.prepare_cached(
-            "INSERT OR IGNORE INTO note_topics (note_id, topic, created_at_ms, in_trash, flags)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT OR IGNORE INTO note_topics (note_id, topic, created_at_ms, in_trash, flags, is_user_src)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
         let mut stmt_del_tags = self
             .conn
@@ -2035,6 +2513,7 @@ impl IndexDb {
         for item in items {
             let meta = item.meta;
             let topics_json = serde_json::to_string(&meta.topics)?;
+            let topic_sources_json = serde_json::to_string(&meta.topic_sources)?;
             let tags_json = serde_json::to_string(&meta.tags)?;
             let title_source = match meta.title_source {
                 TitleSource::User => "user",
@@ -2048,6 +2527,7 @@ impl IndexDb {
             let deleted_at = meta.deleted_at.map(|d| d.to_rfc3339());
             let has_audio = meta.has_audio || !meta.recordings.is_empty();
             let recording_count = meta.recordings.len() as i64;
+            let note_kind_str = meta.note_kind.as_str();
 
             stmt_meta.execute(params![
                 meta.id,
@@ -2063,6 +2543,7 @@ impl IndexDb {
                 meta.version as i64,
                 topics_json,
                 meta.topics_locked as i64,
+                topic_sources_json,
                 tags_json,
                 meta.has_image as i64,
                 meta.has_code as i64,
@@ -2070,6 +2551,7 @@ impl IndexDb {
                 meta.has_link as i64,
                 has_audio as i64,
                 recording_count,
+                note_kind_str,
                 item.body,
                 item.transcript_text,
                 item.content_hash,
@@ -2097,12 +2579,15 @@ impl IndexDb {
             for topic in &meta.topics {
                 let t = topic.trim();
                 if !t.is_empty() {
+                    let is_user =
+                        is_user_managed_topic(t, &meta.topic_sources, meta.topics_locked);
                     stmt_ins_topic.execute(params![
                         meta.id,
                         t,
                         created_at_ms,
                         item.in_trash as i64,
-                        note_flags as i64
+                        note_flags as i64,
+                        is_user
                     ])?;
                 }
             }
@@ -2201,6 +2686,8 @@ impl IndexDb {
                                 item.meta.topics.clone(),
                                 item.meta.topics_locked,
                                 flags,
+                                item.meta.note_kind,
+                                item.meta.created_at.timestamp_millis(),
                                 item.meta.updated_at.timestamp_millis(),
                                 tags_lc,
                             );
@@ -2279,6 +2766,8 @@ impl IndexDb {
         let mut topics_by_row = Vec::with_capacity(active_count);
         let mut locked_by_row = Vec::with_capacity(active_count);
         let mut flags_by_row = Vec::with_capacity(active_count);
+        let mut note_kind_by_row = Vec::with_capacity(active_count);
+        let mut created_at_ms_by_row = Vec::with_capacity(active_count);
         let mut updated_at_ms_by_row = Vec::with_capacity(active_count);
         let mut tags_lc_by_row = Vec::with_capacity(active_count);
 
@@ -2300,6 +2789,7 @@ impl IndexDb {
                     item.meta.has_link,
                     item.meta.has_audio || !item.meta.recordings.is_empty(),
                 );
+                let created_at_ms = item.meta.created_at.timestamp_millis();
                 let updated_at_ms = item.meta.updated_at.timestamp_millis();
                 let tags_lc: Vec<String> =
                     item.meta.tags.iter().map(|t| t.to_lowercase()).collect();
@@ -2309,6 +2799,8 @@ impl IndexDb {
                     topics_by_row[existing_row] = item.meta.topics.clone();
                     locked_by_row[existing_row] = item.meta.topics_locked;
                     flags_by_row[existing_row] = flags;
+                    note_kind_by_row[existing_row] = item.meta.note_kind;
+                    created_at_ms_by_row[existing_row] = created_at_ms;
                     updated_at_ms_by_row[existing_row] = updated_at_ms;
                     tags_lc_by_row[existing_row] = tags_lc;
                 } else {
@@ -2319,6 +2811,8 @@ impl IndexDb {
                     topics_by_row.push(item.meta.topics.clone());
                     locked_by_row.push(item.meta.topics_locked);
                     flags_by_row.push(flags);
+                    note_kind_by_row.push(item.meta.note_kind);
+                    created_at_ms_by_row.push(created_at_ms);
                     updated_at_ms_by_row.push(updated_at_ms);
                     tags_lc_by_row.push(tags_lc);
                 }
@@ -2334,6 +2828,8 @@ impl IndexDb {
         guard.topics_by_row = topics_by_row;
         guard.locked_by_row = locked_by_row;
         guard.flags_by_row = flags_by_row;
+        guard.note_kind_by_row = note_kind_by_row;
+        guard.created_at_ms_by_row = created_at_ms_by_row;
         guard.updated_at_ms_by_row = updated_at_ms_by_row;
         guard.tags_lc_by_row = tags_lc_by_row;
         guard.centroids.clear();
@@ -2347,31 +2843,30 @@ impl IndexDb {
         Ok(())
     }
 
-    /// 纯元数据批处理（供重洗 / 删流 / 改名流）：
-    /// - 事务外按唯一主题集合缓存 JSON 序列化与 jieba 分词（9,700 篇仅分词 ~24 次）；
-    /// - 事务内仅更新 `notes_meta`、`note_topics` 与轻量 `notes_topics_fts`（完全不触碰重型 `notes_fts` 正文倒排表！）；
+    /// 纯元数据批处理（供体检应用 / 撤销 / 删流 / 改名流 / 批量标记来源）：
+    /// - 事务外按唯一主题集合缓存 JSON 序列化与 jieba 分词；
+    /// - 事务内同步更新 `notes_meta`（含 `topic_sources_json`）、`note_topics`（含 `is_user_src`）与轻量 `notes_topics_fts`（不触碰重型 `notes_fts` 正文倒排表）；
     /// - 所有 rowid 查询均在 `BEGIN IMMEDIATE` 事务内执行，杜绝并发漂移。
-    pub fn update_notes_topics_batch(
-        &self,
-        updates: &[(String, Vec<String>, bool, u64, String)],
-    ) -> Result<()> {
+    pub fn update_notes_topics_batch(&self, updates: &[NoteTopicBatchUpdate]) -> Result<()> {
         if updates.is_empty() {
             return Ok(());
         }
 
         // 在事务外按唯一主题集合缓存 JSON 与分词结果，消除 99%+ 重复分词与序列化
         let mut topic_cache: HashMap<&[String], (String, String)> = HashMap::new();
-        for (_, new_topics, _, _, _) in updates {
-            let key = new_topics.as_slice();
+        let mut sources_json_list: Vec<String> = Vec::with_capacity(updates.len());
+        for u in updates {
+            let key = u.topics.as_slice();
             if !topic_cache.contains_key(key) {
-                let topics_json = serde_json::to_string(new_topics)?;
-                let topics_tok = if new_topics.is_empty() {
+                let topics_json = serde_json::to_string(&u.topics)?;
+                let topics_tok = if u.topics.is_empty() {
                     String::new()
                 } else {
-                    tokenize_for_index(&new_topics.join(" "))
+                    tokenize_for_index(&u.topics.join(" "))
                 };
                 topic_cache.insert(key, (topics_json, topics_tok));
             }
+            sources_json_list.push(serde_json::to_string(&u.topic_sources)?);
         }
 
         let rev = self.run_in_immediate_tx(|| {
@@ -2382,15 +2877,15 @@ impl IndexDb {
             )?;
             let mut stmt_meta = self.conn.prepare_cached(
                 "UPDATE notes_meta
-                 SET topics_json = ?2, topics_locked = ?3, version = ?4, content_hash = ?5
+                 SET topics_json = ?2, topic_sources_json = ?3, topics_locked = ?4, version = ?5, content_hash = ?6
                  WHERE id = ?1",
             )?;
             let mut stmt_del_topics = self
                 .conn
                 .prepare_cached("DELETE FROM note_topics WHERE note_id = ?1")?;
             let mut stmt_ins_topic = self.conn.prepare_cached(
-                "INSERT OR IGNORE INTO note_topics (note_id, topic, created_at_ms, in_trash, flags)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT OR IGNORE INTO note_topics (note_id, topic, created_at_ms, in_trash, flags, is_user_src)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             let mut stmt_del_topics_fts = self
                 .conn
@@ -2399,18 +2894,19 @@ impl IndexDb {
                 "INSERT INTO notes_topics_fts (rowid, note_id, topics_tok) VALUES (?1, ?2, ?3)",
             )?;
 
-            for (id, new_topics, topics_locked, new_version, new_hash) in updates {
-                let (topics_json, topics_tok) = &topic_cache[new_topics.as_slice()];
+            for (u, topic_sources_json) in updates.iter().zip(sources_json_list.iter()) {
+                let (topics_json, topics_tok) = &topic_cache[u.topics.as_slice()];
                 stmt_meta.execute(params![
-                    id,
+                    u.id,
                     topics_json,
-                    *topics_locked as i64,
-                    *new_version as i64,
-                    new_hash,
+                    topic_sources_json,
+                    u.topics_locked as i64,
+                    u.version as i64,
+                    u.content_hash,
                 ])?;
-                stmt_del_topics.execute(params![id])?;
+                stmt_del_topics.execute(params![u.id])?;
                 if let Some((rowid, created_at_ms, in_trash, flags)) = stmt_rowid
-                    .query_row(params![id], |r| {
+                    .query_row(params![u.id], |r| {
                         Ok((
                             r.get::<_, i64>(0)?,
                             r.get::<_, i64>(1)?,
@@ -2420,29 +2916,32 @@ impl IndexDb {
                     })
                     .optional()?
                 {
-                    for topic in new_topics {
+                    for topic in &u.topics {
                         let t = topic.trim();
                         if !t.is_empty() {
+                            let is_user =
+                                is_user_managed_topic(t, &u.topic_sources, u.topics_locked);
                             stmt_ins_topic.execute(params![
-                                id,
+                                u.id,
                                 t,
                                 created_at_ms,
                                 in_trash,
-                                flags
+                                flags,
+                                is_user
                             ])?;
                         }
                     }
                     stmt_del_topics_fts.execute(params![rowid])?;
                     if !topics_tok.is_empty() {
-                        stmt_ins_topics_fts.execute(params![rowid, id, topics_tok])?;
+                        stmt_ins_topics_fts.execute(params![rowid, u.id, topics_tok])?;
                     }
                 }
             }
 
             let rev = self.bump_db_rev()?;
             if updates.len() <= 32 {
-                for (id, _, _, _, _) in updates {
-                    self.record_vec_changelog(rev, id, "U")?;
+                for u in updates {
+                    self.record_vec_changelog(rev, &u.id, "U")?;
                 }
             } else {
                 self.record_vec_changelog(rev, "", "R")?;
@@ -2453,12 +2952,12 @@ impl IndexDb {
         let mut guard = self.vector_cache.write().unwrap_or_else(|e| e.into_inner());
         if guard.loaded {
             if updates.len() <= 64 {
-                for (id, new_topics, topics_locked, _, _) in updates {
-                    guard.update_row_meta(id, new_topics.clone(), *topics_locked);
+                for u in updates {
+                    guard.update_row_meta(&u.id, u.topics.clone(), u.topics_locked);
                 }
             } else {
-                for (id, new_topics, topics_locked, _, _) in updates {
-                    guard.update_row_meta_deferred(id, new_topics.clone(), *topics_locked);
+                for u in updates {
+                    guard.update_row_meta_deferred(&u.id, u.topics.clone(), u.topics_locked);
                 }
             }
             if rev >= guard.db_rev {
@@ -2598,6 +3097,7 @@ impl IndexDb {
                 SELECT id, title, title_source, summary, created_at, updated_at, deleted_at,
                        version, topics_json, topics_locked, tags_json,
                        has_image, has_code, has_todo, has_link, has_audio, recording_count,
+                       note_kind,
                        body_raw, last_touched_at, touch_count
                 FROM notes_meta
                 WHERE id IN ({})
@@ -2685,6 +3185,282 @@ impl IndexDb {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         Ok((total.max(0) as usize, locked.max(0) as usize))
+    }
+
+    /// 经验相似度阈值校准：从当前向量矩阵中确定性抽样异类对，自动适配任意本地 ONNX / 云端 / 词项 Embedding 的余弦分布
+    pub fn estimate_similarity_calibration(&self, embedder: &dyn Embedder) -> SimilarityCalibration {
+        let is_dense = embedder.is_dense_semantic();
+        let default_cal = SimilarityCalibration::default_for(is_dense);
+        if self.ensure_vector_cache_loaded(embedder.model_id()).is_err() {
+            return default_cal;
+        }
+        let guard = self.vector_cache.read().unwrap_or_else(|e| e.into_inner());
+        let n = guard.ids.len();
+        let dims = guard.dims;
+        if dims == 0 || n < 12 {
+            return default_cal;
+        }
+
+        // 确定性抽样最多 160 对跨流/非同流笔记余弦相似度作为背景噪声分布
+        let mut bg_sims: Vec<f64> = Vec::with_capacity(160);
+        let stride_i = (n / 20).max(1);
+        let stride_j = (n / 13).max(1);
+        let mut i = 0usize;
+        while i < n && bg_sims.len() < 160 {
+            let vi = &guard.data[i * dims..(i + 1) * dims];
+            let ti = &guard.topics_by_row[i];
+            let mut j = (i + stride_j) % n;
+            let mut probes = 0usize;
+            while probes < 8 && bg_sims.len() < 160 {
+                if j != i {
+                    let tj = &guard.topics_by_row[j];
+                    let shares_topic = !ti.is_empty()
+                        && !tj.is_empty()
+                        && ti.iter().any(|t| tj.iter().any(|u| u == t));
+                    if !shares_topic {
+                        let vj = &guard.data[j * dims..(j + 1) * dims];
+                        let sim = dot_product(vi, vj);
+                        if sim.is_finite() {
+                            bg_sims.push(sim);
+                        }
+                    }
+                }
+                j = (j + stride_j + 1) % n;
+                probes += 1;
+            }
+            i += stride_i;
+        }
+
+        if bg_sims.len() < 16 {
+            return default_cal;
+        }
+
+        bg_sims.sort_by(|a, b| a.total_cmp(b));
+        let mean = bg_sims.iter().sum::<f64>() / (bg_sims.len() as f64);
+        let var = bg_sims
+            .iter()
+            .map(|&x| (x - mean) * (x - mean))
+            .sum::<f64>()
+            / (bg_sims.len() as f64);
+        let std = var.sqrt().max(0.03);
+        let p95 = bg_sims[((bg_sims.len() as f64 * 0.95) as usize).min(bg_sims.len() - 1)];
+
+        if is_dense {
+            // 稠密模型：stay 宽松护老流，assign 严格保精度，suspect 明确低于背景噪声线才判疑错配
+            let assign = (p95 + 0.08).max(mean + 1.8 * std).clamp(0.46, 0.78);
+            let stay = (mean + 0.9 * std).clamp(0.32, assign - 0.06);
+            let suspect = (mean + 0.35 * std).clamp(0.22, stay - 0.05);
+            let margin = (std * 0.9).clamp(0.06, 0.14);
+            SimilarityCalibration {
+                assign_threshold: assign,
+                stay_threshold: stay,
+                suspect_threshold: suspect,
+                margin,
+                bg_mean: mean,
+                bg_p95: p95,
+            }
+        } else {
+            let assign = (p95 + 0.06).max(mean + 1.8 * std).clamp(0.18, 0.45);
+            let stay = (mean + 0.8 * std).clamp(0.10, assign - 0.04);
+            let suspect = (mean + 0.25 * std).clamp(0.06, stay - 0.03);
+            let margin = (std * 0.8).clamp(0.05, 0.12);
+            SimilarityCalibration {
+                assign_threshold: assign,
+                stay_threshold: stay,
+                suspect_threshold: suspect,
+                margin,
+                bg_mean: mean,
+                bg_p95: p95,
+            }
+        }
+    }
+
+    /// 一次性从常驻矩阵提取全部活跃笔记（含锁定与未锁定）快照，供老文件分类体检毫秒级计算黄金质心与逐篇体检
+    pub fn extract_all_active_vectors_snapshot(
+        &self,
+        embedder: &dyn Embedder,
+    ) -> Result<ActiveVectorSnapshot> {
+        self.ensure_vector_cache_loaded(embedder.model_id())?;
+        let guard = self.vector_cache.read().unwrap_or_else(|e| e.into_inner());
+        Ok(ActiveVectorSnapshot {
+            ids: guard.ids.clone(),
+            topics_by_row: guard.topics_by_row.clone(),
+            locked_by_row: guard.locked_by_row.clone(),
+            data: guard.data.clone(),
+            dims: guard.dims,
+        })
+    }
+
+    /// 为给定瀑布流集合加载代表性标题（优先已锁定黄金样本 + 名称匹配 + 避开无意义标题，每流最多 `per_topic` 条），
+    /// 供 LLM 精准区分同形/多义流名，零正文读取。
+    pub fn load_topic_representative_titles(
+        &self,
+        topics: &[String],
+        per_topic: usize,
+    ) -> Result<HashMap<String, Vec<String>>> {
+        let mut out: HashMap<String, Vec<String>> = HashMap::new();
+        if topics.is_empty() || per_topic == 0 {
+            return Ok(out);
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "
+            SELECT m.title, m.topics_locked
+            FROM note_topics nt
+            JOIN notes_meta m ON m.id = nt.note_id
+            WHERE nt.topic = ?1 AND m.in_trash = 0
+            ORDER BY m.topics_locked DESC, m.updated_at_ms DESC
+            LIMIT 24
+            ",
+        )?;
+        for topic in topics {
+            let clean = topic.trim();
+            if clean.is_empty() || out.contains_key(clean) {
+                continue;
+            }
+            let topic_lc = clean.to_lowercase();
+            let rows = stmt.query_map(params![clean], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
+            })?;
+            let mut candidates: Vec<(i32, String)> = Vec::new();
+            for r in rows {
+                let (title, locked) = r?;
+                let trimmed = title.trim();
+                if trimmed.is_empty() || trimmed == "未命名" || trimmed == "随手记" {
+                    continue;
+                }
+                let t_lc = trimmed.to_lowercase();
+                let mut score: i32 = 0;
+                if locked {
+                    score += 40;
+                }
+                if t_lc.contains(&topic_lc) {
+                    score += 30;
+                }
+                // 纯日期/短编号标题信息量低，降权
+                if trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '/' | '\'' | ' '))
+                {
+                    score -= 20;
+                }
+                candidates.push((score, trimmed.to_string()));
+            }
+            // 稳定排序：保持同分时原有的最近更新顺序
+            candidates.sort_by(|a, b| b.0.cmp(&a.0));
+            let titles: Vec<String> = candidates
+                .into_iter()
+                .map(|(_, t)| t)
+                .take(per_topic)
+                .collect();
+            if !titles.is_empty() {
+                out.insert(clean.to_string(), titles);
+            }
+        }
+        Ok(out)
+    }
+
+    /// 加载单篇活跃笔记的已缓存向量（供语义召回与纠偏匹配复用，零重算）
+    pub fn load_note_vector(&self, note_id: &str, model_id: &str) -> Option<Vec<f32>> {
+        if self.ensure_vector_cache_loaded(model_id).is_err() {
+            return None;
+        }
+        let guard = self.vector_cache.read().unwrap_or_else(|e| e.into_inner());
+        let &row = guard.id_to_row.get(note_id)?;
+        if guard.dims == 0 {
+            return None;
+        }
+        Some(guard.data[row * guard.dims..(row + 1) * guard.dims].to_vec())
+    }
+
+    /// 一次性查询全部活跃笔记的基础元数据（含 `has_audio`），供分类体检零磁盘扫描
+    pub fn list_active_notes_for_audit(&self) -> Result<Vec<AuditNoteRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "
+            SELECT
+                id,
+                title,
+                summary,
+                COALESCE(
+                    NULLIF(TRIM(substr(body_raw, 1, 320)), ''),
+                    NULLIF(TRIM(substr(transcript_text, 1, 320)), ''),
+                    summary
+                ) AS excerpt,
+                topics_json,
+                topic_sources_json,
+                topics_locked,
+                (has_audio != 0 OR recording_count > 0) AS has_audio
+            FROM notes_meta
+            WHERE in_trash = 0
+            ORDER BY updated_at_ms DESC, id DESC
+            ",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let id: String = r.get(0)?;
+            let title: String = r.get(1)?;
+            let summary: String = r.get(2)?;
+            let excerpt: String = r.get(3)?;
+            let topics_json: String = r.get(4)?;
+            let sources_json: String = r.get(5)?;
+            let locked: i64 = r.get(6)?;
+            let has_audio: i64 = r.get(7)?;
+            Ok((
+                id,
+                title,
+                summary,
+                excerpt,
+                topics_json,
+                sources_json,
+                locked != 0,
+                has_audio != 0,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (id, title, summary, excerpt, topics_json, sources_json, topics_locked, has_audio) =
+                r?;
+            let topics: Vec<String> = serde_json::from_str(&topics_json).unwrap_or_default();
+            let topic_sources: BTreeMap<String, TopicSource> =
+                serde_json::from_str(&sources_json).unwrap_or_default();
+            out.push(AuditNoteRow {
+                id,
+                title,
+                summary,
+                excerpt,
+                topics,
+                topic_sources,
+                topics_locked,
+                has_audio,
+            });
+        }
+        Ok(out)
+    }
+
+    /// 查询挂有指定瀑布流的全部活跃笔记 ID（供按流批量标记标签来源使用）
+    pub fn list_active_note_ids_by_topic(&self, topic: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "
+            SELECT nt.note_id
+            FROM note_topics nt
+            JOIN notes_meta m ON m.id = nt.note_id
+            WHERE nt.topic = ?1 AND m.in_trash = 0
+            ",
+        )?;
+        let rows = stmt.query_map(params![topic], |r| r.get::<_, String>(0))?;
+        let mut ids = Vec::new();
+        for r in rows {
+            ids.push(r?);
+        }
+        Ok(ids)
+    }
+
+    /// 轻量查询单篇笔记当前在索引里的 topics 列表（供 Watcher 检测外部编辑器手改 frontmatter）
+    pub fn get_note_topics(&self, id: &str) -> Result<Option<Vec<String>>> {
+        let opt: Option<String> = self
+            .conn
+            .prepare_cached("SELECT topics_json FROM notes_meta WHERE id = ?1")?
+            .query_row(params![id], |r| r.get(0))
+            .optional()?;
+        Ok(opt.map(|s| serde_json::from_str(&s).unwrap_or_default()))
     }
 
     /// 按 IDs 仅查询 title 与 summary（供聚类命名代表样本使用，零正文读取）
@@ -2915,12 +3691,12 @@ impl IndexDb {
         let mut conditions = vec!["m.in_trash = ?".to_string()];
         let mut params: Vec<Value> = vec![Value::Integer(in_trash as i64)];
 
-        if let Some(ref topic) = filter.topic {
+        for topic in filter.required_topics() {
             conditions.push(
                 "EXISTS (SELECT 1 FROM note_topics nt WHERE nt.note_id = m.id AND nt.topic = ?)"
                     .to_string(),
             );
-            params.push(Value::Text(topic.clone()));
+            params.push(Value::Text(topic));
         }
         if let Some(ref tag) = filter.tag {
             conditions.push(
@@ -2933,6 +3709,10 @@ impl IndexDb {
             conditions
                 .push("NOT EXISTS (SELECT 1 FROM note_topics nt WHERE nt.note_id = m.id)".to_string());
         }
+        if let Some(kind) = filter.note_kind {
+            conditions.push("m.note_kind = ?".to_string());
+            params.push(Value::Text(kind.as_str().to_string()));
+        }
 
         let limit = filter.limit.unwrap_or(100) as i64;
         let offset = filter.offset.unwrap_or(0) as i64;
@@ -2943,7 +3723,8 @@ impl IndexDb {
             "
             SELECT m.id, m.title, m.title_source, m.summary, m.created_at, m.updated_at, m.deleted_at,
                    m.version, m.topics_json, m.topics_locked, m.tags_json,
-                   m.has_image, m.has_code, m.has_todo, m.has_link, m.has_audio, m.recording_count
+                   m.has_image, m.has_code, m.has_todo, m.has_link, m.has_audio, m.recording_count,
+                   m.note_kind
             FROM notes_meta m
             WHERE {}
             ORDER BY m.updated_at_ms DESC, m.id DESC
@@ -2967,7 +3748,8 @@ impl IndexDb {
             "
             SELECT m.id, m.title, m.title_source, m.summary, m.created_at, m.updated_at, m.deleted_at,
                    m.version, m.topics_json, m.topics_locked, m.tags_json,
-                   m.has_image, m.has_code, m.has_todo, m.has_link, m.has_audio, m.recording_count
+                   m.has_image, m.has_code, m.has_todo, m.has_link, m.has_audio, m.recording_count,
+                   m.note_kind
             FROM notes_meta m
             WHERE m.in_trash = 1
             ORDER BY m.updated_at_ms DESC, m.id DESC
@@ -2993,12 +3775,12 @@ impl IndexDb {
             );
             has_extra_filter = true;
         }
-        if let Some(ref topic) = q.topic {
+        for topic in q.required_topics() {
             conditions.push(
                 "EXISTS (SELECT 1 FROM note_topics nt WHERE nt.note_id = m.id AND nt.topic = ?)"
                     .to_string(),
             );
-            params.push(Value::Text(topic.clone()));
+            params.push(Value::Text(topic));
             has_extra_filter = true;
         }
         if let Some(ref tag) = q.tag {
@@ -3029,6 +3811,11 @@ impl IndexDb {
             params.push(Value::Integer(v as i64));
             has_extra_filter = true;
         }
+        if let Some(kind) = q.note_kind {
+            conditions.push("m.note_kind = ?".to_string());
+            params.push(Value::Text(kind.as_str().to_string()));
+            has_extra_filter = true;
+        }
         if let Some(since) = q.since {
             conditions.push("m.updated_at_ms >= ?".to_string());
             params.push(Value::Integer(since.timestamp_millis()));
@@ -3044,7 +3831,69 @@ impl IndexDb {
     }
 
     /// 混合检索（FTS5 下推 + 常驻连续向量矩阵点积 + 仅按 Top-K IDs 回表生成高亮片段）
+    ///
+    /// 当 `q.soft_topics == true` 且指定了目标流（`topic`/`topics`）时，标签作为相关性「线索」而非硬门槛：
+    /// 1. 先按原逻辑查出精确命中目标流的强线索结果（`soft_matched = false`）；
+    /// 2. 若数量不足当前页需求，再去掉 `topic`/`topics` 限制（严格保留时间区间/回收站/其他确定性条件），
+    ///    以关键词（若空则拼接目标流名）执行 FTS5 + 语义混合检索，过滤精确命中后标记 `soft_matched = true` 排在后面。
     pub fn search(&self, q: &SearchQuery, embedder: &dyn Embedder) -> Result<Vec<SearchHit>> {
+        let required_topics = q.required_topics();
+        if !q.soft_topics || required_topics.is_empty() {
+            return self.search_strict(q, embedder);
+        }
+
+        let limit = q.limit.unwrap_or(20);
+        let offset = q.offset.unwrap_or(0);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let needed = offset.saturating_add(limit);
+
+        let mut exact_q = q.clone();
+        exact_q.soft_topics = false;
+        exact_q.offset = Some(0);
+        exact_q.limit = Some(needed);
+        let exact_hits = self.search_strict(&exact_q, embedder)?;
+
+        if exact_hits.len() >= needed {
+            return Ok(exact_hits.into_iter().skip(offset).take(limit).collect());
+        }
+
+        let exact_ids: HashSet<String> = exact_hits.iter().map(|h| h.note.id.clone()).collect();
+        let remaining = needed.saturating_sub(exact_hits.len());
+
+        let soft_query_text = if q.query.trim().is_empty() {
+            required_topics.join(" ")
+        } else {
+            q.query.trim().to_string()
+        };
+
+        let mut soft_q = q.clone();
+        soft_q.query = soft_query_text;
+        soft_q.topic = None;
+        soft_q.topics = Vec::new();
+        soft_q.soft_topics = false;
+        soft_q.mode = SearchMode::Hybrid;
+        soft_q.offset = Some(0);
+        soft_q.limit = Some(remaining.saturating_add(exact_ids.len()).max(20));
+
+        let raw_soft_hits = self.search_strict(&soft_q, embedder)?;
+        let mut combined = exact_hits;
+        for mut hit in raw_soft_hits {
+            if exact_ids.contains(&hit.note.id) {
+                continue;
+            }
+            hit.soft_matched = true;
+            combined.push(hit);
+            if combined.len() >= needed {
+                break;
+            }
+        }
+
+        Ok(combined.into_iter().skip(offset).take(limit).collect())
+    }
+
+    fn search_strict(&self, q: &SearchQuery, embedder: &dyn Embedder) -> Result<Vec<SearchHit>> {
         let limit = q.limit.unwrap_or(20);
         let offset = q.offset.unwrap_or(0);
         let (where_sql, base_params, has_extra_filter) = Self::build_search_structured_where(q);
@@ -3059,7 +3908,8 @@ impl IndexDb {
                 "
                 SELECT m.id, m.title, m.title_source, m.summary, m.created_at, m.updated_at, m.deleted_at,
                        m.version, m.topics_json, m.topics_locked, m.tags_json,
-                       m.has_image, m.has_code, m.has_todo, m.has_link, m.has_audio, m.recording_count
+                       m.has_image, m.has_code, m.has_todo, m.has_link, m.has_audio, m.recording_count,
+                       m.note_kind
                 FROM notes_meta m
                 WHERE {}
                 ORDER BY m.updated_at_ms DESC, m.id DESC
@@ -3079,6 +3929,7 @@ impl IndexDb {
                     match_line: None,
                     score: 1.0,
                     match_kind: MatchKind::Keyword,
+                    soft_matched: false,
                 });
             }
             return Ok(hits);
@@ -3140,33 +3991,36 @@ impl IndexDb {
             return Ok(Vec::new());
         }
 
-        // 4. 仅按最终 Top-K IDs 回表读取 body_raw 和 transcript_text 生成高亮片段
+        // 4. 仅按最终 Top-K IDs 分批回表读取 body_raw 和 transcript_text 生成高亮片段（防大 limit 超 SQLite 变量数上限）
         let top_ids: Vec<String> = page_items.iter().map(|(id, _, _)| id.clone()).collect();
-        let placeholders = vec!["?"; top_ids.len()].join(", ");
-        let fetch_sql = format!(
-            "
-            SELECT id, title, title_source, summary, created_at, updated_at, deleted_at,
-                   version, topics_json, topics_locked, tags_json,
-                   has_image, has_code, has_todo, has_link, has_audio, recording_count,
-                   body_raw, transcript_text
-            FROM notes_meta
-            WHERE id IN ({})
-            ",
-            placeholders
-        );
-        let mut stmt = self.conn.prepare_cached(&fetch_sql)?;
-        let fetch_params: Vec<Value> = top_ids.into_iter().map(Value::Text).collect();
-        let rows = stmt.query_map(params_from_iter(fetch_params.iter()), |row| {
-            let summary = row_to_summary(row)?;
-            let body: String = row.get(17)?;
-            let transcript: String = row.get::<_, Option<String>>(18)?.unwrap_or_default();
-            Ok((summary, body, transcript))
-        })?;
-
-        let mut fetched_map: HashMap<String, (NoteSummary, String, String)> = HashMap::new();
-        for r in rows {
-            let (s, body, transcript) = r?;
-            fetched_map.insert(s.id.clone(), (s, body, transcript));
+        let mut fetched_map: HashMap<String, (NoteSummary, String, String)> =
+            HashMap::with_capacity(top_ids.len());
+        for chunk in top_ids.chunks(200) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let fetch_sql = format!(
+                "
+                SELECT id, title, title_source, summary, created_at, updated_at, deleted_at,
+                       version, topics_json, topics_locked, tags_json,
+                       has_image, has_code, has_todo, has_link, has_audio, recording_count,
+                       note_kind,
+                       body_raw, transcript_text
+                FROM notes_meta
+                WHERE id IN ({})
+                ",
+                placeholders
+            );
+            let mut stmt = self.conn.prepare_cached(&fetch_sql)?;
+            let fetch_params: Vec<Value> = chunk.iter().cloned().map(Value::Text).collect();
+            let rows = stmt.query_map(params_from_iter(fetch_params.iter()), |row| {
+                let summary = row_to_summary(row)?;
+                let body: String = row.get(18)?;
+                let transcript: String = row.get::<_, Option<String>>(19)?.unwrap_or_default();
+                Ok((summary, body, transcript))
+            })?;
+            for r in rows {
+                let (s, body, transcript) = r?;
+                fetched_map.insert(s.id.clone(), (s, body, transcript));
+            }
         }
 
         let mut hits = Vec::with_capacity(page_items.len());
@@ -3191,6 +4045,7 @@ impl IndexDb {
                     match_line,
                     score,
                     match_kind,
+                    soft_matched: false,
                 });
             }
         }
@@ -3498,7 +4353,8 @@ impl IndexDb {
             .items)
     }
 
-    /// 语义相关笔记推荐（带真实命中总数与是否有更多标记）
+    /// 语义相关笔记推荐（带真实命中总数与是否有更多标记）：
+    /// 融合语义向量相似度与时间相邻轻量加权（低于相似度阈值的噪声严格过滤）
     pub fn related_notes_with_total(
         &self,
         note_id: &str,
@@ -3515,7 +4371,10 @@ impl IndexDb {
         self.ensure_vector_cache_loaded(embedder.model_id())?;
         let threshold = embedder.related_threshold();
 
-        let (top_pairs, total_matched): (Vec<(String, f64)>, usize) = {
+        const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+        const WEEK_MS: i64 = 7 * DAY_MS;
+
+        let (top_entries, total_matched): (Vec<(String, f64)>, usize) = {
             let guard = self.vector_cache.read().unwrap_or_else(|e| e.into_inner());
             let dims = guard.dims;
             if dims == 0 {
@@ -3533,16 +4392,40 @@ impl IndexDb {
                 });
             };
             let target_vec = &guard.data[target_row * dims..(target_row + 1) * dims];
-            let mut scored: Vec<(usize, f64)> = Vec::new();
+            let target_created_ms = guard
+                .created_at_ms_by_row
+                .get(target_row)
+                .copied()
+                .unwrap_or(0);
+
+            // (row, rank_score, raw_sim)
+            let mut scored: Vec<(usize, f64, f64)> = Vec::new();
             for row in 0..guard.ids.len() {
                 if row == target_row {
                     continue;
                 }
                 let row_vec = &guard.data[row * dims..(row + 1) * dims];
                 let sim = dot_product(target_vec, row_vec);
-                if sim >= threshold {
-                    scored.push((row, sim));
+                if sim < threshold {
+                    continue;
                 }
+
+                let row_created_ms = guard.created_at_ms_by_row.get(row).copied().unwrap_or(0);
+                let dt_ms = if target_created_ms > 0 && row_created_ms > 0 {
+                    (target_created_ms - row_created_ms).abs()
+                } else {
+                    i64::MAX
+                };
+                let temporal_boost = if dt_ms <= DAY_MS {
+                    0.04
+                } else if dt_ms <= WEEK_MS {
+                    0.02
+                } else {
+                    0.0
+                };
+
+                let rank_score = sim + temporal_boost;
+                scored.push((row, rank_score, sim));
             }
             let total_matched = scored.len();
             if scored.len() > limit {
@@ -3552,14 +4435,14 @@ impl IndexDb {
                 scored.truncate(limit);
             }
             scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-            let top_pairs: Vec<(String, f64)> = scored
+            let top_entries: Vec<(String, f64)> = scored
                 .into_iter()
-                .map(|(row, sim)| (guard.ids[row].clone(), sim))
+                .map(|(row, _rank, sim)| (guard.ids[row].clone(), sim))
                 .collect();
-            (top_pairs, total_matched)
+            (top_entries, total_matched)
         };
 
-        if top_pairs.is_empty() {
+        if top_entries.is_empty() {
             return Ok(RelatedNotesResult {
                 items: Vec::new(),
                 total: 0,
@@ -3567,38 +4450,40 @@ impl IndexDb {
             });
         }
 
-        let placeholders = vec!["?"; top_pairs.len()].join(", ");
+        let placeholders = vec!["?"; top_entries.len()].join(", ");
         let sql = format!(
             "
             SELECT id, title, title_source, summary, created_at, updated_at, deleted_at,
                    version, topics_json, topics_locked, tags_json,
-                   has_image, has_code, has_todo, has_link, has_audio, recording_count
+                   has_image, has_code, has_todo, has_link, has_audio, recording_count,
+                   note_kind
             FROM notes_meta
             WHERE in_trash = 0 AND id IN ({})
             ",
             placeholders
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let params: Vec<Value> = top_pairs
+        let params: Vec<Value> = top_entries
             .iter()
             .map(|(id, _)| Value::Text(id.clone()))
             .collect();
         let rows = stmt.query_map(params_from_iter(params.iter()), row_to_summary)?;
 
-        let mut summary_map: HashMap<String, NoteSummary> = HashMap::with_capacity(top_pairs.len());
+        let mut summary_map: HashMap<String, NoteSummary> = HashMap::with_capacity(top_entries.len());
         for r in rows {
             let s = r?;
             summary_map.insert(s.id.clone(), s);
         }
 
-        let requested_count = top_pairs.len();
+        let requested_count = top_entries.len();
         let mut out = Vec::with_capacity(requested_count);
-        for (id, sim) in top_pairs {
+        for (id, sim) in top_entries {
             if let Some(note) = summary_map.remove(&id) {
+                let reason = format!("语义相似度 {:.0}%", sim * 100.0);
                 out.push(RelatedNote {
                     note,
                     similarity: sim,
-                    reason: format!("语义相似度 {:.0}%", sim * 100.0),
+                    reason,
                 });
             }
         }
@@ -3610,33 +4495,6 @@ impl IndexDb {
             total,
             has_more,
         })
-    }
-
-    pub fn load_embeddings_for_clustering(
-        &self,
-        embedder: &dyn Embedder,
-    ) -> Result<Vec<(String, String, Vec<f32>)>> {
-        let mut stmt = self.conn.prepare(
-            "
-            SELECT m.id, m.title, m.body_raw, e.vector
-            FROM notes_meta m
-            JOIN note_embeddings e ON e.note_id = m.id
-            WHERE m.in_trash = 0 AND m.topics_locked = 0 AND e.model_id = ?1
-            ",
-        )?;
-        let rows = stmt.query_map(params![embedder.model_id()], |row| {
-            let id: String = row.get(0)?;
-            let title: String = row.get(1)?;
-            let body: String = row.get(2)?;
-            let blob: Vec<u8> = row.get(3)?;
-            Ok((id, format!("{}\n{}", title, body), decode_vector_le(&blob)))
-        })?;
-
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
     }
 
     /// 返回每个已有主题的 L2 归一化质心向量（零拷贝共享 Arc，配合增量质心实现 O(1) 热点读取）
@@ -3685,7 +4543,11 @@ impl IndexDb {
 
         let mut stmt_topics = self.conn.prepare_cached(
             "
-            SELECT nt.topic, COUNT(*) AS cnt, MAX(m.updated_at_ms) AS max_u_ms
+            SELECT
+                nt.topic,
+                COUNT(*) AS cnt,
+                MAX(m.updated_at_ms) AS max_u_ms,
+                MAX(CASE WHEN m.topics_locked = 1 OR nt.is_user_src != 0 THEN 1 ELSE 0 END) AS has_user_src
             FROM note_topics nt
             JOIN notes_meta m ON m.id = nt.note_id
             WHERE m.in_trash = 0
@@ -3697,13 +4559,14 @@ impl IndexDb {
             let name: String = row.get(0)?;
             let count: i64 = row.get(1)?;
             let max_u_ms: Option<i64> = row.get(2)?;
-            Ok((name, count.max(0) as usize, max_u_ms))
+            let has_user_src: i64 = row.get(3)?;
+            Ok((name, count.max(0) as usize, max_u_ms, has_user_src != 0))
         })?;
 
         let mut active_topics = Vec::new();
         let mut archived_topics = Vec::new();
         for r in topic_rows {
-            let (name, note_count, max_u_ms) = r?;
+            let (name, note_count, max_u_ms, has_manual_or_imported) = r?;
             let last_updated = max_u_ms.and_then(|ms| {
                 DateTime::from_timestamp_millis(ms).map(|dt| dt.with_timezone(&Local))
             });
@@ -3713,6 +4576,7 @@ impl IndexDb {
                 note_count,
                 last_updated,
                 active,
+                has_manual_or_imported,
             };
             if active {
                 active_topics.push(info);
@@ -3750,7 +4614,818 @@ impl IndexDb {
         })
     }
 
-    /// 构造无限流 SQL 基础过滤条件（不含游标与锚点，支持内嵌关键词收窄）
+    /// 仅返回被用户显式锁定（`topics_locked != 0`）且未进回收站的高频主题名，
+    /// 供一键重洗作为锚定主题参考，避免上一轮 AI 自动生成的冗余旧主题自我延续。
+    pub fn list_locked_topics(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "
+            SELECT nt.topic, COUNT(*) AS cnt
+            FROM note_topics nt
+            JOIN notes_meta m ON m.id = nt.note_id
+            WHERE m.in_trash = 0 AND m.topics_locked != 0
+            GROUP BY nt.topic
+            ORDER BY cnt DESC, nt.topic ASC
+            ",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut topics = Vec::new();
+        for r in rows {
+            topics.push(r?);
+        }
+        Ok(topics)
+    }
+
+    /// 瀑布流全景台聚合引擎（方案 B：星海总览 / 单星预览 / 时光回放；纯 SQLite 高效聚合，零磁盘 `.md` 读取）
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_stream_explorer(
+        &self,
+        query: Option<&str>,
+        selected_topics: &[String],
+        include_archived: bool,
+        active_topic_days: u32,
+        pinned_streams: &[String],
+        embedder: &dyn Embedder,
+        since: Option<&str>,
+        until: Option<&str>,
+    ) -> Result<StreamExplorerData> {
+        let query_clean = query.unwrap_or("").trim().to_string();
+        // 方案 B 单星预览：最多只选 1 个瀑布流
+        let mut selected_clean = crate::model::collect_required_topics(&None, selected_topics);
+        selected_clean.truncate(1);
+        let selected_set: HashSet<String> = selected_clean.iter().cloned().collect();
+        let pinned_set: HashSet<String> = pinned_streams
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+
+        let since_ms = parse_explorer_time_bound(since, false)?;
+        let until_ms = parse_explorer_time_bound(until, true)?;
+        let has_time_filter = since_ms.is_some() || until_ms.is_some();
+
+        let now = Local::now();
+        let now_ms = now.timestamp_millis();
+        const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+        let archive_cutoff_ms = (now - Duration::days(active_topic_days as i64)).timestamp_millis();
+        let spark_window_start_ms = now_ms - 30 * DAY_MS;
+
+        // 1. 全库活跃笔记总数
+        let total_notes: usize = self
+            .conn
+            .prepare_cached("SELECT COUNT(*) FROM notes_meta WHERE in_trash = 0")?
+            .query_row([], |r| r.get::<_, i64>(0))?
+            .max(0) as usize;
+
+        // 2. 全库各瀑布流基础指标聚合（单次 SQL，含最早笔记创建时间 first_seen_at）
+        struct RawStreamStat {
+            note_count: usize,
+            todo_count: usize,
+            meeting_count: usize,
+            max_updated_ms: Option<i64>,
+            min_created_ms: Option<i64>,
+        }
+        let mut stats_map: HashMap<String, RawStreamStat> = HashMap::new();
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "
+                SELECT nt.topic,
+                       COUNT(*) AS cnt,
+                       COALESCE(SUM(CASE WHEN m.has_todo != 0 THEN 1 ELSE 0 END), 0) AS todo_cnt,
+                       COALESCE(SUM(CASE WHEN m.note_kind = 'meeting' THEN 1 ELSE 0 END), 0) AS meeting_cnt,
+                       MAX(m.updated_at_ms) AS max_u_ms,
+                       MIN(m.created_at_ms) AS min_c_ms
+                FROM note_topics nt
+                JOIN notes_meta m ON m.id = nt.note_id
+                WHERE m.in_trash = 0
+                GROUP BY nt.topic
+                ",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?.max(0) as usize,
+                    r.get::<_, i64>(2)?.max(0) as usize,
+                    r.get::<_, i64>(3)?.max(0) as usize,
+                    r.get::<_, Option<i64>>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                ))
+            })?;
+            for r in rows {
+                let (name, note_count, todo_count, meeting_count, max_updated_ms, min_created_ms) =
+                    r?;
+                stats_map.insert(
+                    name,
+                    RawStreamStat {
+                        note_count,
+                        todo_count,
+                        meeting_count,
+                        max_updated_ms,
+                        min_created_ms,
+                    },
+                );
+            }
+        }
+        // 确保用户置顶空流与当前选中的流均出现在节点表中
+        for name in pinned_set.iter().chain(selected_clean.iter()) {
+            stats_map.entry(name.clone()).or_insert(RawStreamStat {
+                note_count: 0,
+                todo_count: 0,
+                meeting_count: 0,
+                max_updated_ms: None,
+                min_created_ms: None,
+            });
+        }
+
+        // 3. 近 30 天 6 桶（每 5 天一桶，旧→新）sparkline（仅扫近 30 天活跃记录）
+        let mut sparklines: HashMap<String, [u32; 6]> = HashMap::new();
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "
+                SELECT nt.topic, m.created_at_ms
+                FROM note_topics nt
+                JOIN notes_meta m ON m.id = nt.note_id
+                WHERE m.in_trash = 0 AND m.created_at_ms >= ?1
+                ",
+            )?;
+            let rows = stmt.query_map(params![spark_window_start_ms], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            let bucket_span_ms = 5 * DAY_MS;
+            for r in rows {
+                let (topic, ts_ms) = r?;
+                let bucket = ((ts_ms - spark_window_start_ms) / bucket_span_ms).clamp(0, 5) as usize;
+                let arr = sparklines.entry(topic).or_insert([0u32; 6]);
+                arr[bucket] = arr[bucket].saturating_add(1);
+            }
+        }
+
+        // 确定每个流的 archived 状态与可见集合
+        let mut visible_stream_set: HashSet<String> = HashSet::with_capacity(stats_map.len());
+        for (name, st) in &stats_map {
+            let pinned = pinned_set.contains(name);
+            let archived = !pinned
+                && st
+                    .max_updated_ms
+                    .map(|ms| ms < archive_cutoff_ms)
+                    .unwrap_or(false);
+            if include_archived || !archived || selected_set.contains(name) {
+                visible_stream_set.insert(name.clone());
+            }
+        }
+
+        // 4. 计算当前筛选集合的 matched_notes / matched_count / preview_notes（方案 B 不再计算双流共现）
+        const PREVIEW_LIMIT: usize = 24;
+        let has_filter = !selected_clean.is_empty() || !query_clean.is_empty() || has_time_filter;
+        let (matched_notes, matched_count_map, preview_notes, exact_ids_opt) = if !has_filter {
+            (total_notes, HashMap::new(), Vec::new(), None)
+        } else if query_clean.is_empty() {
+            // 纯单流 / 时间区间筛选（全走 SQL CTE）
+            let mut cte_params: Vec<Value> = Vec::new();
+            let cte = if let Some(topic) = selected_clean.first() {
+                let mut cte_conds = vec![
+                    "m.in_trash = 0".to_string(),
+                    "nt0.in_trash = 0".to_string(),
+                    "nt0.topic = ?".to_string(),
+                ];
+                cte_params.push(Value::Text(topic.clone()));
+                append_created_time_conds(
+                    &mut cte_conds,
+                    &mut cte_params,
+                    "m.created_at_ms",
+                    since_ms,
+                    until_ms,
+                );
+                format!(
+                    "WITH matched AS (SELECT m.id AS note_id FROM notes_meta m JOIN note_topics nt0 ON nt0.note_id = m.id WHERE {})",
+                    cte_conds.join(" AND ")
+                )
+            } else {
+                let mut cte_conds = vec!["m.in_trash = 0".to_string()];
+                append_created_time_conds(
+                    &mut cte_conds,
+                    &mut cte_params,
+                    "m.created_at_ms",
+                    since_ms,
+                    until_ms,
+                );
+                format!(
+                    "WITH matched AS (SELECT m.id AS note_id FROM notes_meta m WHERE {})",
+                    cte_conds.join(" AND ")
+                )
+            };
+
+            let matched_cnt: usize = {
+                let sql = format!("{} SELECT COUNT(*) FROM matched", cte);
+                self.conn
+                    .prepare(&sql)?
+                    .query_row(params_from_iter(cte_params.iter()), |r| r.get::<_, i64>(0))?
+                    .max(0) as usize
+            };
+
+            let mut m_counts: HashMap<String, usize> = HashMap::new();
+            if matched_cnt > 0 {
+                let sql = format!(
+                    "{} SELECT nt.topic, COUNT(*) FROM note_topics nt JOIN matched mt ON mt.note_id = nt.note_id WHERE nt.in_trash = 0 GROUP BY nt.topic",
+                    cte
+                );
+                let mut stmt = self.conn.prepare(&sql)?;
+                let rows = stmt.query_map(params_from_iter(cte_params.iter()), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as usize))
+                })?;
+                for r in rows {
+                    let (t, c) = r?;
+                    m_counts.insert(t, c);
+                }
+            }
+
+            let mut previews: Vec<NoteSummary> = Vec::new();
+            if matched_cnt > 0 {
+                let sql = format!(
+                    "{} SELECT m.id, m.title, m.title_source, m.summary, m.created_at, m.updated_at, m.deleted_at,
+                               m.version, m.topics_json, m.topics_locked, m.tags_json,
+                               m.has_image, m.has_code, m.has_todo, m.has_link, m.has_audio, m.recording_count,
+                               m.note_kind
+                        FROM notes_meta m
+                        JOIN matched mt ON mt.note_id = m.id
+                        ORDER BY m.created_at_ms DESC, m.id DESC
+                        LIMIT {}",
+                    cte, PREVIEW_LIMIT
+                );
+                let mut stmt = self.conn.prepare(&sql)?;
+                let rows = stmt.query_map(params_from_iter(cte_params.iter()), row_to_summary)?;
+                for r in rows {
+                    previews.push(r?);
+                }
+            }
+
+            (matched_cnt, m_counts, previews, None)
+        } else {
+            // 带搜索词（可叠加单流与时间区间）：结合 FTS5 + 语义检索 + 流名子串匹配
+            let mut base_conds = vec!["m.in_trash = 0".to_string()];
+            let mut base_params: Vec<Value> = Vec::new();
+            for topic in &selected_clean {
+                base_conds.push(
+                    "EXISTS (SELECT 1 FROM note_topics nt WHERE nt.note_id = m.id AND nt.topic = ?)"
+                        .to_string(),
+                );
+                base_params.push(Value::Text(topic.clone()));
+            }
+            append_created_time_conds(
+                &mut base_conds,
+                &mut base_params,
+                "m.created_at_ms",
+                since_ms,
+                until_ms,
+            );
+            let base_where = base_conds.join(" AND ");
+            let tokens = tokenize_for_query(&query_clean);
+            let kw = self.run_fts_search_sql(&tokens, &query_clean, &base_where, &base_params)?;
+
+            let stream_filter = StreamQuery {
+                topics: selected_clean.clone(),
+                ..Default::default()
+            };
+            let mut sem = self.run_semantic_search_stream_filtered(
+                &query_clean,
+                (!selected_clean.is_empty()).then_some(&stream_filter),
+                embedder,
+            )?;
+            if has_time_filter && !sem.is_empty() {
+                let sem_ids: Vec<String> = sem.iter().map(|(id, _)| id.clone()).collect();
+                let allowed = self.filter_ids_by_created_range(&sem_ids, since_ms, until_ms)?;
+                sem.retain(|(id, _)| allowed.contains(id));
+            }
+
+            // 补充直接命中流名子串的笔记（如输入「销售」命中「销售流程需求」）
+            let mut matched_ids: Vec<String> = Vec::new();
+            let mut seen_ids: HashSet<String> = HashSet::new();
+            for (id, _) in kw.into_iter().chain(sem) {
+                if seen_ids.insert(id.clone()) {
+                    matched_ids.push(id);
+                }
+            }
+            {
+                let ql = query_clean.to_lowercase();
+                let mut topic_conds = vec![
+                    "m.in_trash = 0".to_string(),
+                    "nt.in_trash = 0".to_string(),
+                    "instr(lower(nt.topic), ?) > 0".to_string(),
+                ];
+                let mut topic_params: Vec<Value> = vec![Value::Text(ql)];
+                for req in &selected_clean {
+                    topic_conds.push(
+                        "EXISTS (SELECT 1 FROM note_topics ntx WHERE ntx.note_id = nt.note_id AND ntx.topic = ?)"
+                            .to_string(),
+                    );
+                    topic_params.push(Value::Text(req.clone()));
+                }
+                append_created_time_conds(
+                    &mut topic_conds,
+                    &mut topic_params,
+                    "m.created_at_ms",
+                    since_ms,
+                    until_ms,
+                );
+                let sql = format!(
+                    "SELECT DISTINCT nt.note_id FROM note_topics nt JOIN notes_meta m ON m.id = nt.note_id WHERE {}",
+                    topic_conds.join(" AND ")
+                );
+                let mut stmt = self.conn.prepare(&sql)?;
+                let rows = stmt
+                    .query_map(params_from_iter(topic_params.iter()), |r| r.get::<_, String>(0))?;
+                for r in rows {
+                    let id = r?;
+                    if seen_ids.insert(id.clone()) {
+                        matched_ids.push(id);
+                    }
+                }
+            }
+
+            let matched_cnt = matched_ids.len();
+            let mut m_counts: HashMap<String, usize> = HashMap::new();
+            let mut preview_candidates: Vec<(i64, String)> = Vec::new();
+
+            if !matched_ids.is_empty() {
+                for chunk in matched_ids.chunks(400) {
+                    let placeholders = vec!["?"; chunk.len()].join(", ");
+                    let params_chunk: Vec<Value> =
+                        chunk.iter().cloned().map(Value::Text).collect();
+
+                    let sql_topics = format!(
+                        "SELECT topic FROM note_topics WHERE in_trash = 0 AND note_id IN ({})",
+                        placeholders
+                    );
+                    let mut stmt_t = self.conn.prepare(&sql_topics)?;
+                    let rows_t =
+                        stmt_t.query_map(params_from_iter(params_chunk.iter()), |r| {
+                            r.get::<_, String>(0)
+                        })?;
+                    for r in rows_t {
+                        let topic = r?;
+                        *m_counts.entry(topic).or_insert(0) += 1;
+                    }
+
+                    // 收集 (created_at_ms, id) 用于选出最新前 24 条预览
+                    let sql_ts = format!(
+                        "SELECT id, created_at_ms FROM notes_meta WHERE in_trash = 0 AND id IN ({})",
+                        placeholders
+                    );
+                    let mut stmt_ts = self.conn.prepare(&sql_ts)?;
+                    let rows_ts =
+                        stmt_ts.query_map(params_from_iter(params_chunk.iter()), |r| {
+                            Ok((r.get::<_, i64>(1)?, r.get::<_, String>(0)?))
+                        })?;
+                    for r in rows_ts {
+                        preview_candidates.push(r?);
+                    }
+                }
+            }
+
+            preview_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            preview_candidates.truncate(PREVIEW_LIMIT);
+
+            let mut previews: Vec<NoteSummary> = Vec::new();
+            if !preview_candidates.is_empty() {
+                let top_ids: Vec<String> =
+                    preview_candidates.into_iter().map(|(_, id)| id).collect();
+                let placeholders = vec!["?"; top_ids.len()].join(", ");
+                let sql_prev = format!(
+                    "SELECT id, title, title_source, summary, created_at, updated_at, deleted_at,
+                            version, topics_json, topics_locked, tags_json,
+                            has_image, has_code, has_todo, has_link, has_audio, recording_count,
+                            note_kind
+                     FROM notes_meta
+                     WHERE in_trash = 0 AND id IN ({})",
+                    placeholders
+                );
+                let mut stmt_p = self.conn.prepare(&sql_prev)?;
+                let p_vals: Vec<Value> = top_ids.iter().cloned().map(Value::Text).collect();
+                let rows_p = stmt_p.query_map(params_from_iter(p_vals.iter()), row_to_summary)?;
+                let mut by_id: HashMap<String, NoteSummary> =
+                    HashMap::with_capacity(top_ids.len());
+                for r in rows_p {
+                    let s = r?;
+                    by_id.insert(s.id.clone(), s);
+                }
+                for id in top_ids {
+                    if let Some(s) = by_id.remove(&id) {
+                        previews.push(s);
+                    }
+                }
+            }
+
+            (matched_cnt, m_counts, previews, Some(seen_ids))
+        };
+
+        // 5. 按月聚合全库真实登山海拔走势（升序，最多保留最近 36 个月）
+        let timeline_elevation = self.build_timeline_elevation()?;
+
+        // 6. 当选中了目标流时，计算语义/全文兜底相关笔记（最多 8 篇，排除精确命中，严格尊重时间区间与非回收站）
+        let related_notes = if !selected_clean.is_empty() {
+            self.compute_explorer_related_notes(
+                &selected_clean,
+                &query_clean,
+                since_ms,
+                until_ms,
+                &preview_notes,
+                exact_ids_opt.as_ref(),
+                embedder,
+            )?
+        } else {
+            Vec::new()
+        };
+
+        // 7. 组装 StreamExplorerNode 列表
+        let mut streams: Vec<StreamExplorerNode> = Vec::with_capacity(visible_stream_set.len());
+        for (name, st) in stats_map {
+            if !visible_stream_set.contains(&name) {
+                continue;
+            }
+            let pinned = pinned_set.contains(&name);
+            let archived = !pinned
+                && st
+                    .max_updated_ms
+                    .map(|ms| ms < archive_cutoff_ms)
+                    .unwrap_or(false);
+            let last_updated_at = st
+                .max_updated_ms
+                .and_then(|ms| {
+                    DateTime::from_timestamp_millis(ms)
+                        .map(|dt| dt.with_timezone(&Local).to_rfc3339())
+                })
+                .unwrap_or_default();
+            let first_seen_at = st.min_created_ms.and_then(|ms| {
+                DateTime::from_timestamp_millis(ms)
+                    .map(|dt| dt.with_timezone(&Local).to_rfc3339())
+            });
+            let sparkline = sparklines
+                .remove(&name)
+                .map(|a| a.to_vec())
+                .unwrap_or_else(|| vec![0u32; 6]);
+            let matched_count = if !has_filter {
+                st.note_count
+            } else {
+                matched_count_map.get(&name).copied().unwrap_or(0)
+            };
+            streams.push(StreamExplorerNode {
+                name,
+                note_count: st.note_count,
+                matched_count,
+                todo_count: st.todo_count,
+                meeting_count: st.meeting_count,
+                last_updated_at,
+                first_seen_at,
+                sparkline,
+                pinned,
+                archived,
+            });
+        }
+        streams.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.matched_count.cmp(&a.matched_count))
+                .then_with(|| b.note_count.cmp(&a.note_count))
+                .then_with(|| b.last_updated_at.cmp(&a.last_updated_at))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+
+        Ok(StreamExplorerData {
+            total_notes,
+            matched_notes,
+            selected_topics: selected_clean,
+            query: query_clean,
+            streams,
+            preview_notes,
+            related_notes,
+            timeline_elevation,
+        })
+    }
+
+    fn filter_ids_by_created_range(
+        &self,
+        ids: &[String],
+        since_ms: Option<i64>,
+        until_ms: Option<i64>,
+    ) -> Result<HashSet<String>> {
+        let mut allowed = HashSet::new();
+        if ids.is_empty() {
+            return Ok(allowed);
+        }
+        for chunk in ids.chunks(400) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let mut conds = vec![
+                "in_trash = 0".to_string(),
+                format!("id IN ({})", placeholders),
+            ];
+            let mut params_v: Vec<Value> = chunk.iter().cloned().map(Value::Text).collect();
+            append_created_time_conds(&mut conds, &mut params_v, "created_at_ms", since_ms, until_ms);
+            let sql = format!("SELECT id FROM notes_meta WHERE {}", conds.join(" AND "));
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(params_v.iter()), |r| r.get::<_, String>(0))?;
+            for r in rows {
+                allowed.insert(r?);
+            }
+        }
+        Ok(allowed)
+    }
+
+    /// 按月（`YYYY.MM`）聚合全库活跃笔记的新增与累计数量（走 `idx_notes_created_ym` 覆盖索引，升序，最多保留最近 36 个月）
+    fn build_timeline_elevation(&self) -> Result<Vec<TimelineElevationPoint>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT created_ym, COUNT(*)
+             FROM notes_meta
+             WHERE in_trash = 0 AND created_ym != ''
+             GROUP BY created_ym
+             ORDER BY created_ym ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as usize))
+        })?;
+
+        let mut cumulative = 0usize;
+        let mut points = Vec::new();
+        for r in rows {
+            let (ym, new_count) = r?;
+            let Some((y_str, m_str)) = ym.split_once('-') else {
+                continue;
+            };
+            let (Ok(y), Ok(m)) = (y_str.parse::<i32>(), m_str.parse::<u32>()) else {
+                continue;
+            };
+            if !(1..=12).contains(&m) {
+                continue;
+            }
+            cumulative += new_count;
+            let (next_y, next_m) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+            let last_day = NaiveDate::from_ymd_opt(next_y, next_m, 1)
+                .and_then(|d| d.pred_opt())
+                .map(|d| d.day())
+                .unwrap_or(28);
+            points.push(TimelineElevationPoint {
+                label: format!("{:04}.{:02}", y, m),
+                start_date: format!("{:04}-{:02}-01", y, m),
+                end_date: format!("{:04}-{:02}-{:02}", y, m, last_day),
+                new_count,
+                cumulative_count: cumulative,
+            });
+        }
+
+        const MAX_MONTHS: usize = 36;
+        if points.len() > MAX_MONTHS {
+            let drop_count = points.len() - MAX_MONTHS;
+            points.drain(0..drop_count);
+        }
+
+        Ok(points)
+    }
+
+    /// 计算瀑布流全景台的语义/全文兜底相关笔记（最多 8 篇，排除精确命中，严格尊重时间区间与非回收站）
+    #[allow(clippy::too_many_arguments)]
+    fn compute_explorer_related_notes(
+        &self,
+        selected_topics: &[String],
+        query_clean: &str,
+        since_ms: Option<i64>,
+        until_ms: Option<i64>,
+        preview_notes: &[NoteSummary],
+        exact_ids_opt: Option<&HashSet<String>>,
+        embedder: &dyn Embedder,
+    ) -> Result<Vec<NoteSummary>> {
+        if selected_topics.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let fallback_query = if query_clean.is_empty() {
+            selected_topics.join(" ")
+        } else {
+            format!("{} {}", selected_topics.join(" "), query_clean)
+        };
+
+        // 1. FTS5 + 子串检索（不限 topics，严格保留时间区间与非回收站）
+        let mut time_conds = vec!["m.in_trash = 0".to_string()];
+        let mut time_params: Vec<Value> = Vec::new();
+        append_created_time_conds(
+            &mut time_conds,
+            &mut time_params,
+            "m.created_at_ms",
+            since_ms,
+            until_ms,
+        );
+        let time_where = time_conds.join(" AND ");
+        let fts_tokens = tokenize_for_query(&fallback_query);
+        let fts_ranked =
+            self.run_fts_search_sql(&fts_tokens, &fallback_query, &time_where, &time_params)?;
+
+        // 2. 语义检索（查询文本向量 + 若有精确命中则结合精确命中笔记质心向量）
+        let q_vec = embedder.try_embed_query(&fallback_query);
+        let mut sem_q_ids: Vec<String> = Vec::new();
+        let mut sem_c_ids: Vec<String> = Vec::new();
+
+        if self.ensure_vector_cache_loaded(embedder.model_id()).is_ok() {
+            let threshold = embedder.semantic_search_threshold();
+            let guard = self.vector_cache.read().unwrap_or_else(|e| e.into_inner());
+            let dims = guard.dims;
+            if dims > 0 && !guard.ids.is_empty() {
+                // 从已精确命中的预览笔记构造语义质心向量
+                let centroid_vec: Option<Vec<f32>> = if !preview_notes.is_empty() {
+                    let mut sum = vec![0.0f32; dims];
+                    let mut cnt = 0usize;
+                    for p in preview_notes.iter().take(12) {
+                        if let Some(&row) = guard.id_to_row.get(&p.id) {
+                            let row_vec = &guard.data[row * dims..(row + 1) * dims];
+                            for (acc, &val) in sum.iter_mut().zip(row_vec.iter()) {
+                                *acc += val;
+                            }
+                            cnt += 1;
+                        }
+                    }
+                    if cnt > 0 {
+                        l2_normalize(&mut sum);
+                        Some(sum)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let q_vec_valid = q_vec.as_deref().filter(|v| v.len() == dims);
+                let c_vec_valid = centroid_vec.as_deref().filter(|v| v.len() == dims);
+
+                if q_vec_valid.is_some() || c_vec_valid.is_some() {
+                    let mut q_scored: Vec<(usize, f64)> = Vec::new();
+                    let mut c_scored: Vec<(usize, f64)> = Vec::new();
+
+                    for row in 0..guard.ids.len() {
+                        if let Some(s_ms) = since_ms {
+                            let c_ms = guard.created_at_ms_by_row.get(row).copied().unwrap_or(0);
+                            if c_ms < s_ms {
+                                continue;
+                            }
+                        }
+                        if let Some(u_ms) = until_ms {
+                            let c_ms = guard.created_at_ms_by_row.get(row).copied().unwrap_or(0);
+                            if c_ms > u_ms {
+                                continue;
+                            }
+                        }
+                        let id = &guard.ids[row];
+                        if let Some(exact_set) = exact_ids_opt {
+                            if exact_set.contains(id) {
+                                continue;
+                            }
+                        }
+                        // 排除已打满全部目标流的精确命中笔记
+                        let row_topics = &guard.topics_by_row[row];
+                        if selected_topics
+                            .iter()
+                            .all(|req| row_topics.iter().any(|t| t == req))
+                        {
+                            continue;
+                        }
+
+                        let row_vec = &guard.data[row * dims..(row + 1) * dims];
+                        if let Some(qv) = q_vec_valid {
+                            let sim = dot_product(qv, row_vec);
+                            if sim >= threshold {
+                                q_scored.push((row, sim));
+                            }
+                        }
+                        if let Some(cv) = c_vec_valid {
+                            let sim = dot_product(cv, row_vec);
+                            if sim >= threshold {
+                                c_scored.push((row, sim));
+                            }
+                        }
+                    }
+
+                    const SEM_TOP_K: usize = 30;
+                    if q_scored.len() > SEM_TOP_K {
+                        q_scored.select_nth_unstable_by(SEM_TOP_K, |a, b| {
+                            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        q_scored.truncate(SEM_TOP_K);
+                    }
+                    q_scored
+                        .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                    sem_q_ids = q_scored
+                        .into_iter()
+                        .map(|(row, _)| guard.ids[row].clone())
+                        .collect();
+
+                    if c_scored.len() > SEM_TOP_K {
+                        c_scored.select_nth_unstable_by(SEM_TOP_K, |a, b| {
+                            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        c_scored.truncate(SEM_TOP_K);
+                    }
+                    c_scored
+                        .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                    sem_c_ids = c_scored
+                        .into_iter()
+                        .map(|(row, _)| guard.ids[row].clone())
+                        .collect();
+                }
+            }
+        }
+
+        // 3. 三路 RRF 融合排序
+        let mut rrf_scores: HashMap<String, f64> = HashMap::new();
+        let k = 60.0f64;
+        let mut fts_rank = 0usize;
+        for (id, _) in fts_ranked {
+            if let Some(exact_set) = exact_ids_opt {
+                if exact_set.contains(&id) {
+                    continue;
+                }
+            }
+            fts_rank += 1;
+            *rrf_scores.entry(id).or_insert(0.0) += 1.0 / (k + fts_rank as f64);
+            if fts_rank >= 40 {
+                break;
+            }
+        }
+        for (idx, id) in sem_q_ids.into_iter().enumerate() {
+            *rrf_scores.entry(id).or_insert(0.0) += 1.0 / (k + (idx + 1) as f64);
+        }
+        for (idx, id) in sem_c_ids.into_iter().enumerate() {
+            *rrf_scores.entry(id).or_insert(0.0) += 1.0 / (k + (idx + 1) as f64);
+        }
+
+        if rrf_scores.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut ranked_candidates: Vec<(String, f64)> = rrf_scores.into_iter().collect();
+        ranked_candidates.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        ranked_candidates.truncate(32);
+
+        // 4. 回表验证非回收站、时间区间，并剔除已打满全部目标流的笔记，保留前 8 篇
+        let cand_ids: Vec<String> = ranked_candidates.into_iter().map(|(id, _)| id).collect();
+        let placeholders = vec!["?"; cand_ids.len()].join(", ");
+        let mut sql_conds = vec![
+            "m.in_trash = 0".to_string(),
+            format!("m.id IN ({})", placeholders),
+        ];
+        let mut sql_params: Vec<Value> = cand_ids.iter().cloned().map(Value::Text).collect();
+        if let Some(s_ms) = since_ms {
+            sql_conds.push("m.created_at_ms >= ?".to_string());
+            sql_params.push(Value::Integer(s_ms));
+        }
+        if let Some(u_ms) = until_ms {
+            sql_conds.push("m.created_at_ms <= ?".to_string());
+            sql_params.push(Value::Integer(u_ms));
+        }
+
+        // 排除已经同时拥有全部 selected_topics 的精确命中笔记
+        let all_selected_exists: Vec<String> = selected_topics
+            .iter()
+            .map(|_| {
+                "EXISTS (SELECT 1 FROM note_topics nt WHERE nt.note_id = m.id AND nt.in_trash = 0 AND nt.topic = ?)"
+                    .to_string()
+            })
+            .collect();
+        sql_conds.push(format!("NOT ({})", all_selected_exists.join(" AND ")));
+        for t in selected_topics {
+            sql_params.push(Value::Text(t.clone()));
+        }
+
+        let sql = format!(
+            "SELECT m.id, m.title, m.title_source, m.summary, m.created_at, m.updated_at, m.deleted_at,
+                    m.version, m.topics_json, m.topics_locked, m.tags_json,
+                    m.has_image, m.has_code, m.has_todo, m.has_link, m.has_audio, m.recording_count,
+                    m.note_kind
+             FROM notes_meta m
+             WHERE {}",
+            sql_conds.join(" AND ")
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(sql_params.iter()), row_to_summary)?;
+        let mut by_id: HashMap<String, NoteSummary> = HashMap::with_capacity(cand_ids.len());
+        for r in rows {
+            let summary = r?;
+            by_id.insert(summary.id.clone(), summary);
+        }
+
+        const MAX_RELATED: usize = 8;
+        let mut out = Vec::with_capacity(MAX_RELATED);
+        for id in cand_ids {
+            if let Some(summary) = by_id.remove(&id) {
+                out.push(summary);
+                if out.len() >= MAX_RELATED {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// 构造无限流 SQL 基础过滤条件（不含游标与锚点，支持多瀑布流 AND 交集与内嵌关键词收窄）
     /// 返回 `Ok(None)` 表示关键词命中集为空，调用方可直接短路返回空页。
     fn build_stream_base_where(
         &self,
@@ -3761,12 +5436,12 @@ impl IndexDb {
         let mut params: Vec<Value> = vec![Value::Integer(q.in_trash as i64)];
         let mut has_extra_filter = false;
 
-        if let Some(ref topic) = q.topic {
+        for topic in q.required_topics() {
             conditions.push(
                 "EXISTS (SELECT 1 FROM note_topics nt WHERE nt.note_id = m.id AND nt.topic = ?)"
                     .to_string(),
             );
-            params.push(Value::Text(topic.clone()));
+            params.push(Value::Text(topic));
             has_extra_filter = true;
         }
         if let Some(ref tag) = q.tag {
@@ -3800,6 +5475,11 @@ impl IndexDb {
         if let Some(v) = q.has_link {
             conditions.push("m.has_link = ?".to_string());
             params.push(Value::Integer(v as i64));
+            has_extra_filter = true;
+        }
+        if let Some(kind) = q.note_kind {
+            conditions.push("m.note_kind = ?".to_string());
+            params.push(Value::Text(kind.as_str().to_string()));
             has_extra_filter = true;
         }
 
@@ -3970,6 +5650,7 @@ impl IndexDb {
                 SELECT id, title, title_source, summary, created_at, updated_at, deleted_at,
                        version, topics_json, topics_locked, tags_json,
                        has_image, has_code, has_todo, has_link, has_audio, recording_count,
+                       note_kind,
                        body_raw, last_touched_at, touch_count
                 FROM notes_meta
                 WHERE id IN ({})
@@ -4258,17 +5939,22 @@ impl IndexDb {
     pub fn list_stream(&self, q: &StreamQuery, embedder: &dyn Embedder) -> Result<StreamPage> {
         let limit = q.limit.unwrap_or(40).clamp(1, 200);
 
-        // 单主题（可叠加特征位过滤、无 tag/query/uncategorized）直走 note_topics 覆盖索引零回表极速路径
+        // 单主题（可叠加特征位过滤、无 tag/query/note_kind/uncategorized）直走 note_topics 覆盖索引零回表极速路径；
+        // 多主题 AND 交集走标准 SQL（高效走 note_topics 索引）
         let has_query = q
             .query
             .as_deref()
             .map(str::trim)
             .map(|s| !s.is_empty())
             .unwrap_or(false);
-        if let Some(ref topic) = q.topic {
-            if !has_query && q.tag.is_none() && !q.uncategorized_only {
-                return self.list_stream_topic_fast(q, topic, limit);
-            }
+        let required_topics = q.required_topics();
+        if required_topics.len() == 1
+            && !has_query
+            && q.tag.is_none()
+            && q.note_kind.is_none()
+            && !q.uncategorized_only
+        {
+            return self.list_stream_topic_fast(q, &required_topics[0], limit);
         }
 
         let Some((base_where, base_params)) = self.build_stream_base_where(q, embedder)? else {
@@ -4298,6 +5984,7 @@ impl IndexDb {
                     SELECT m.id, m.title, m.title_source, m.summary, m.created_at, m.updated_at, m.deleted_at,
                            m.version, m.topics_json, m.topics_locked, m.tags_json,
                            m.has_image, m.has_code, m.has_todo, m.has_link, m.has_audio, m.recording_count,
+                           m.note_kind,
                            m.body_raw, m.last_touched_at, m.touch_count
                     FROM notes_meta m
                     WHERE {} AND m.created_at_ms < ?
@@ -4381,6 +6068,7 @@ impl IndexDb {
                 SELECT m.id, m.title, m.title_source, m.summary, m.created_at, m.updated_at, m.deleted_at,
                        m.version, m.topics_json, m.topics_locked, m.tags_json,
                        m.has_image, m.has_code, m.has_todo, m.has_link, m.has_audio, m.recording_count,
+                       m.note_kind,
                        m.body_raw, m.last_touched_at, m.touch_count
                 FROM notes_meta m
                 WHERE {} AND {}
@@ -4467,6 +6155,7 @@ impl IndexDb {
             SELECT m.id, m.title, m.title_source, m.summary, m.created_at, m.updated_at, m.deleted_at,
                    m.version, m.topics_json, m.topics_locked, m.tags_json,
                    m.has_image, m.has_code, m.has_todo, m.has_link, m.has_audio, m.recording_count,
+                   m.note_kind,
                    m.body_raw, m.last_touched_at, m.touch_count
             FROM notes_meta m
             WHERE {}{}
@@ -4581,6 +6270,61 @@ impl IndexDb {
     }
 }
 
+/// 解析瀑布流全景台时间区间边界（支持 `YYYY-MM-DD` 与 RFC3339）：
+/// - `is_end == false` 时，`YYYY-MM-DD` 映射为本地当日 `00:00:00.000`；
+/// - `is_end == true` 时，`YYYY-MM-DD` 映射为本地当日 `23:59:59.999`；
+/// - `None` 或空白字符串返回 `Ok(None)`。
+fn parse_explorer_time_bound(raw: Option<&str>, is_end: bool) -> Result<Option<i64>> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Ok(Some(dt.timestamp_millis()));
+    }
+    if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        let naive = if is_end {
+            d.and_hms_milli_opt(23, 59, 59, 999)
+        } else {
+            d.and_hms_opt(0, 0, 0)
+        };
+        if let Some(naive_dt) = naive {
+            let local_dt = Local
+                .from_local_datetime(&naive_dt)
+                .earliest()
+                .or_else(|| Local.from_local_datetime(&naive_dt).latest())
+                .or_else(|| {
+                    let offset = *Local::now().offset();
+                    offset
+                        .from_local_datetime(&naive_dt)
+                        .earliest()
+                        .map(|dt| dt.with_timezone(&Local))
+                });
+            if let Some(dt) = local_dt {
+                return Ok(Some(dt.timestamp_millis()));
+            }
+        }
+    }
+    Err(MoteError::Config(format!("invalid datetime format: {}", s)))
+}
+
+/// 向 SQL 条件与参数数组追加创建时间区间边界（`since_ms`/`until_ms`）
+fn append_created_time_conds(
+    conds: &mut Vec<String>,
+    params: &mut Vec<Value>,
+    col: &str,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+) {
+    if let Some(s_ms) = since_ms {
+        conds.push(format!("{} >= ?", col));
+        params.push(Value::Integer(s_ms));
+    }
+    if let Some(u_ms) = until_ms {
+        conds.push(format!("{} <= ?", col));
+        params.push(Value::Integer(u_ms));
+    }
+}
+
 /// 将 `"YYYY-MM"` 解析为下个月 1 日 `00:00:00.000`（本地时区）对应的毫秒时间戳
 fn parse_anchor_month_next_start_ms(month: &str) -> Option<i64> {
     let trimmed = month.trim();
@@ -4625,9 +6369,9 @@ fn row_to_stream_card(
     now: DateTime<Local>,
 ) -> rusqlite::Result<StreamCard> {
     let note = row_to_summary(row)?;
-    let body: String = row.get(17)?;
-    let last_touched_str: Option<String> = row.get(18)?;
-    let touch_count: i64 = row.get::<_, Option<i64>>(19)?.unwrap_or(0);
+    let body: String = row.get(18)?;
+    let last_touched_str: Option<String> = row.get(19)?;
+    let touch_count: i64 = row.get::<_, Option<i64>>(20)?.unwrap_or(0);
     let last_touched_at = last_touched_str
         .as_deref()
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
@@ -4661,6 +6405,9 @@ fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<NoteSummary> {
     let has_link: i64 = row.get(14)?;
     let has_audio: i64 = row.get::<_, Option<i64>>(15)?.unwrap_or(0);
     let recording_count: i64 = row.get::<_, Option<i64>>(16)?.unwrap_or(0);
+    let note_kind_str: String = row
+        .get::<_, Option<String>>(17)?
+        .unwrap_or_else(|| "note".to_string());
 
     let created_at = DateTime::parse_from_rfc3339(&created_str)
         .map(|d| d.with_timezone(&Local))
@@ -4689,6 +6436,7 @@ fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<NoteSummary> {
         version: version.max(1) as u64,
         topics: serde_json::from_str(&topics_json).unwrap_or_default(),
         topics_locked: topics_locked != 0,
+        note_kind: NoteKind::from_str_lossy(&note_kind_str),
         tags: serde_json::from_str(&tags_json).unwrap_or_default(),
         has_image: has_image != 0,
         has_code: has_code != 0,
