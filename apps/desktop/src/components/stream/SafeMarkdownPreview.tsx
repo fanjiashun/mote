@@ -1,4 +1,4 @@
-import React, { useCallback } from "react";
+import React, { useCallback, useMemo } from "react";
 import { Check, Play } from "lucide-react";
 import { resolveAssetUrl } from "@/lib/moteApi";
 import { useMoteStore } from "@/store/useMoteStore";
@@ -10,6 +10,10 @@ interface SafeMarkdownPreviewProps {
   noteId?: string;
   compact?: boolean;
   readOnly?: boolean;
+  /** 跳过模块级 LRU 块解析缓存（流式生成高频刷新场景传 true，避免冲刷正常卡片缓存） */
+  skipCache?: boolean;
+  /** 空模板样式预览模式：将【...】与 YYYY-MM-DD 等占位提示渲染为浅色待填字段胶囊 */
+  templatePreview?: boolean;
   onToggleTask?: (lineIndex: number, nextChecked: boolean) => void;
   onSeekTimestamp?: (seconds: number) => void;
 }
@@ -29,6 +33,29 @@ const HEADING_LINE_RE = /^(#{1,6})\s+(.+)$/;
 const QUOTE_LINE_RE = /^>\s?(.*)$/;
 const HR_LINE_RE = /^\s*([-*_])\1{2,}\s*$/;
 const UL_LINE_RE = /^(\s*)[-*+]\s+(.+)$/;
+const TABLE_SEP_RE = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/;
+const PLACEHOLDER_SPLIT_RE = /(【[^】]+】|YYYY-MM-DD)/g;
+
+function splitTableRowCells(line: string): string[] {
+  const trimmed = line.trim();
+  const withoutEdges = trimmed.replace(/^\|/, "").replace(/\|$/, "");
+  // 支持单元格内转义 `\|`
+  const cells: string[] = [];
+  let cur = "";
+  for (let i = 0; i < withoutEdges.length; i += 1) {
+    if (withoutEdges[i] === "\\" && withoutEdges[i + 1] === "|") {
+      cur += "|";
+      i += 1;
+    } else if (withoutEdges[i] === "|") {
+      cells.push(cur.trim());
+      cur = "";
+    } else {
+      cur += withoutEdges[i];
+    }
+  }
+  cells.push(cur.trim());
+  return cells;
+}
 
 const INLINE_TOKEN_RE =
   /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\(https?:\/\/[^)\s]+\)|\[(?:\d{1,2}:)?\d{1,2}:\d{2}\]|https?:\/\/[^\s)\]>]+|(?:^|[\s，。；、])#[A-Za-z0-9_\-\u4e00-\u9fff]{1,24})/g;
@@ -51,6 +78,7 @@ type ParsedBlock =
   | { kind: "heading"; key: string; level: number; tokens: InlineToken[] }
   | { kind: "quote"; key: string; tokens: InlineToken[] }
   | { kind: "hr"; key: string }
+  | { kind: "table"; key: string; headers: InlineToken[][]; rows: InlineToken[][][] }
   | { kind: "ul"; key: string; tokens: InlineToken[] }
   | { kind: "space"; key: string }
   | { kind: "p"; key: string; tokens: InlineToken[] };
@@ -136,9 +164,11 @@ function tokenizeInline(text: string): InlineToken[] {
   return tokens;
 }
 
-function parseMarkdownBlocks(body: string): ParsedBlock[] {
-  const cached = lruGet(parsedBlocksCache, body);
-  if (cached) return cached;
+function parseMarkdownBlocks(body: string, skipCache = false): ParsedBlock[] {
+  if (!skipCache) {
+    const cached = lruGet(parsedBlocksCache, body);
+    if (cached) return cached;
+  }
 
   const normalized = body.includes("\r") ? body.replace(/\r\n/g, "\n") : body;
   const lines = normalized.split("\n");
@@ -228,6 +258,35 @@ function parseMarkdownBlocks(body: string): ParsedBlock[] {
       continue;
     }
 
+    // Markdown 表格（表头行 + --- 分隔行 + 数据行）
+    if (
+      line.includes("|") &&
+      i + 1 < lines.length &&
+      TABLE_SEP_RE.test(lines[i + 1])
+    ) {
+      const headerCells = splitTableRowCells(line);
+      const colCount = headerCells.length;
+      const headers = headerCells.map((c) => tokenizeInline(c));
+      const startRow = i;
+      i += 2;
+      const bodyRows: InlineToken[][][] = [];
+      while (i < lines.length) {
+        const rowLine = lines[i];
+        if (!rowLine.trim() || !rowLine.includes("|")) break;
+        const cells = splitTableRowCells(rowLine);
+        while (cells.length < colCount) cells.push("");
+        bodyRows.push(cells.slice(0, colCount).map((c) => tokenizeInline(c)));
+        i += 1;
+      }
+      blocks.push({
+        kind: "table",
+        key: `tbl-${startRow}`,
+        headers,
+        rows: bodyRows,
+      });
+      continue;
+    }
+
     const ulMatch = UL_LINE_RE.exec(line);
     if (ulMatch) {
       blocks.push({
@@ -253,7 +312,9 @@ function parseMarkdownBlocks(body: string): ParsedBlock[] {
     i += 1;
   }
 
-  lruSet(parsedBlocksCache, body, blocks);
+  if (!skipCache) {
+    lruSet(parsedBlocksCache, body, blocks);
+  }
   return blocks;
 }
 
@@ -273,17 +334,50 @@ function getCompactLine(body: string, codeBadge: string, imgBadge: string): stri
   return singleLine;
 }
 
+function renderTextWithPlaceholders(
+  text: string,
+  keyPrefix: string,
+  templatePreview: boolean,
+): React.ReactNode {
+  if (!templatePreview) return text;
+  const parts = text.split(PLACEHOLDER_SPLIT_RE);
+  if (parts.length <= 1) return text;
+  return parts.map((part, idx) => {
+    if (!part) return null;
+    if (
+      (part.startsWith("【") && part.endsWith("】")) ||
+      part === "YYYY-MM-DD"
+    ) {
+      const display = part.startsWith("【") ? part.slice(1, -1) : part;
+      return (
+        <span
+          key={`${keyPrefix}-ph-${idx}`}
+          className="mx-0.5 inline-block rounded border border-dashed border-[var(--mote-accent)]/40 bg-[var(--mote-accent-soft)]/45 px-1.5 py-[1px] text-[12px] font-normal text-[var(--mote-text-secondary)]"
+        >
+          {display}
+        </span>
+      );
+    }
+    return <React.Fragment key={`${keyPrefix}-tx-${idx}`}>{part}</React.Fragment>;
+  });
+}
+
 function renderTokens(
   tokens: InlineToken[],
   onSeek: (seconds: number) => void,
   canSeek: boolean,
+  templatePreview = false,
 ): React.ReactNode[] {
   const out: React.ReactNode[] = [];
   for (let i = 0; i < tokens.length; i += 1) {
     const tk = tokens[i];
     switch (tk.kind) {
       case "text":
-        out.push(tk.value);
+        out.push(
+          <React.Fragment key={i}>
+            {renderTextWithPlaceholders(tk.value, `t-${i}`, templatePreview)}
+          </React.Fragment>,
+        );
         break;
       case "code":
         out.push(
@@ -308,7 +402,7 @@ function renderTokens(
             key={i}
             href={tk.href}
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
             onClick={(e) => e.stopPropagation()}
             className="text-[var(--mote-accent)] underline decoration-[var(--mote-accent)]/40 underline-offset-2 hover:decoration-[var(--mote-accent)]"
           >
@@ -364,6 +458,8 @@ export const SafeMarkdownPreview = React.memo(function SafeMarkdownPreview({
   noteId,
   compact = false,
   readOnly = false,
+  skipCache = false,
+  templatePreview = false,
   onToggleTask,
   onSeekTimestamp,
 }: SafeMarkdownPreviewProps) {
@@ -382,6 +478,11 @@ export const SafeMarkdownPreview = React.memo(function SafeMarkdownPreview({
     [noteId, onSeekTimestamp],
   );
 
+  const parsed = useMemo(
+    () => (compact ? [] : parseMarkdownBlocks(body, skipCache)),
+    [compact, body, skipCache],
+  );
+
   if (compact) {
     const singleLine = getCompactLine(
       body,
@@ -395,7 +496,6 @@ export const SafeMarkdownPreview = React.memo(function SafeMarkdownPreview({
     );
   }
 
-  const parsed = parseMarkdownBlocks(body);
   const canSeek = Boolean(noteId || onSeekTimestamp);
 
   return (
@@ -470,22 +570,24 @@ export const SafeMarkdownPreview = React.memo(function SafeMarkdownPreview({
                       : "text-[var(--mote-text)]"
                   }`}
                 >
-                  {renderTokens(block.tokens, handleSeek, canSeek)}
+                  {renderTokens(block.tokens, handleSeek, canSeek, templatePreview)}
                 </span>
               </div>
             );
           case "heading": {
             const cls =
               block.level === 1
-                ? "mt-1 mb-1 text-[17.5px] font-semibold tracking-tight text-[var(--mote-text)]"
+                ? "mt-1 mb-1.5 text-[17.5px] font-semibold tracking-tight text-[var(--mote-text)]"
                 : block.level === 2
-                  ? "mt-1 mb-0.5 text-[16px] font-semibold text-[var(--mote-text)]"
+                  ? templatePreview
+                    ? "mt-3 mb-1.5 border-b border-[var(--mote-border)] pb-1 text-[14.5px] font-semibold text-[var(--mote-text)]"
+                    : "mt-1 mb-0.5 text-[16px] font-semibold text-[var(--mote-text)]"
                   : block.level === 3
-                    ? "mt-0.5 text-[15px] font-medium text-[var(--mote-text)]"
-                    : "mt-0.5 text-[14.5px] font-medium text-[var(--mote-text-secondary)]";
+                    ? "mt-2 text-[13.5px] font-semibold text-[var(--mote-text)]"
+                    : "mt-0.5 text-[14px] font-medium text-[var(--mote-text-secondary)]";
             return (
               <div key={block.key} className={cls}>
-                {renderTokens(block.tokens, handleSeek, canSeek)}
+                {renderTokens(block.tokens, handleSeek, canSeek, templatePreview)}
               </div>
             );
           }
@@ -495,34 +597,73 @@ export const SafeMarkdownPreview = React.memo(function SafeMarkdownPreview({
                 key={block.key}
                 className="my-1 border-l-2 border-[var(--mote-border-strong)] pl-3 text-[14px] leading-[1.65] text-[var(--mote-text-secondary)]"
               >
-                {renderTokens(block.tokens, handleSeek, canSeek)}
+                {renderTokens(block.tokens, handleSeek, canSeek, templatePreview)}
               </div>
             );
           case "hr":
             return (
               <hr key={block.key} className="my-2.5 border-t border-[var(--mote-border)]" />
             );
+          case "table":
+            return (
+              <div
+                key={block.key}
+                className="my-2.5 overflow-x-auto rounded-lg border border-[var(--mote-border-strong)]/80"
+              >
+                <table className="w-full border-collapse text-left text-[12.5px] leading-[1.55]">
+                  <thead>
+                    <tr className="bg-[var(--mote-list)]/85">
+                      {block.headers.map((cellTokens, cIdx) => (
+                        <th
+                          key={cIdx}
+                          className="border-b border-r border-[var(--mote-border)] px-3 py-2 font-semibold text-[var(--mote-text)] last:border-r-0"
+                        >
+                          {renderTokens(cellTokens, handleSeek, canSeek, templatePreview)}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {block.rows.map((row, rIdx) => (
+                      <tr
+                        key={rIdx}
+                        className="border-b border-[var(--mote-border)]/75 last:border-b-0 odd:bg-[var(--mote-card-fresh)] even:bg-[var(--mote-list)]/25"
+                      >
+                        {row.map((cellTokens, cIdx) => (
+                          <td
+                            key={cIdx}
+                            className="border-r border-[var(--mote-border)]/75 px-3 py-2 align-top text-[var(--mote-text)] last:border-r-0"
+                          >
+                            {renderTokens(cellTokens, handleSeek, canSeek, templatePreview)}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            );
           case "ul":
             return (
               <div
                 key={block.key}
-                className="flex items-start gap-2 text-[14.5px] leading-[1.7]"
+                className="flex items-start gap-2 text-[14px] leading-[1.7]"
               >
                 <span className="mt-[10px] h-1 w-1 shrink-0 rounded-full bg-[var(--mote-text-muted)]" />
                 <span className="min-w-0 flex-1 break-words">
-                  {renderTokens(block.tokens, handleSeek, canSeek)}
+                  {renderTokens(block.tokens, handleSeek, canSeek, templatePreview)}
                 </span>
               </div>
             );
           case "space":
-            return <div key={block.key} className="h-2.5" />;
+            return <div key={block.key} className="h-2" />;
           case "p":
             return (
               <p
                 key={block.key}
-                className="break-words text-[14.5px] leading-[1.72] text-[var(--mote-text)]"
+                className="break-words text-[14px] leading-[1.7] text-[var(--mote-text)]"
               >
-                {renderTokens(block.tokens, handleSeek, canSeek)}
+                {renderTokens(block.tokens, handleSeek, canSeek, templatePreview)}
               </p>
             );
         }

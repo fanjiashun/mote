@@ -78,6 +78,7 @@ export const INITIAL_MOCK_CONFIG: GlobalConfig = {
   asr_preset: "sense-voice-small-int8",
   asr_language: "auto",
   recording_default_template: "meeting-standard",
+  document_writing_style: "balanced",
   llm_base_url: "",
   llm_api_key: "",
   llm_model: "gpt-4o-mini",

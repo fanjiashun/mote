@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Layers,
   Plus,
@@ -8,6 +8,8 @@ import {
   Settings,
   PanelLeft,
   ChevronUp,
+  ChevronLeft,
+  ChevronRight,
   Hash,
   Compass,
   Search,
@@ -47,7 +49,7 @@ function readInitialRecentOpen(): boolean {
   return true;
 }
 
-export function Sidebar() {
+export const Sidebar = React.memo(function Sidebar() {
   const { t } = useI18n();
 
   const view = useMoteStore((s) => s.view);
@@ -71,6 +73,12 @@ export function Sidebar() {
   const setSettingsTab = useMoteStore((s) => s.setSettingsTab);
   const closeSettings = useMoteStore((s) => s.closeSettings);
   const setSidebarOpen = useMoteStore((s) => s.setSidebarOpen);
+  const canGoBack = useMoteStore((s) => s.navHistoryIndex > 0);
+  const canGoForward = useMoteStore(
+    (s) => s.navHistoryIndex < s.navHistory.length - 1,
+  );
+  const goBack = useMoteStore((s) => s.goBack);
+  const goForward = useMoteStore((s) => s.goForward);
   const sidebarWidth = useMoteStore((s) => s.sidebarWidth);
   const setSidebarWidth = useMoteStore((s) => s.setSidebarWidth);
 
@@ -94,6 +102,7 @@ export function Sidebar() {
     });
   };
 
+  const asideRef = useRef<HTMLElement | null>(null);
   const newInputRef = useRef<HTMLInputElement | null>(null);
   const renameCommitGuardRef = useRef(false);
   const resizeCleanupRef = useRef<(() => void) | null>(null);
@@ -126,6 +135,8 @@ export function Sidebar() {
   const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     e.preventDefault();
+    // 先清理可能残留的旧拖拽监听与 body 光标样式，再记录干净初始态
+    resizeCleanupRef.current?.();
 
     const startX = e.clientX;
     const startWidth = useMoteStore.getState().sidebarWidth;
@@ -140,7 +151,9 @@ export function Sidebar() {
 
     const flushWidth = () => {
       rafId = null;
-      setSidebarWidth(latestWidth, false);
+      if (asideRef.current) {
+        asideRef.current.style.width = `${latestWidth}px`;
+      }
     };
 
     const onPointerMove = (ev: PointerEvent) => {
@@ -162,14 +175,18 @@ export function Sidebar() {
       document.body.style.userSelect = prevUserSelect;
       resizeCleanupRef.current = null;
       if (persist) {
+        if (asideRef.current) {
+          asideRef.current.style.width = `${latestWidth}px`;
+        }
         setResizing(false);
         setSidebarWidth(latestWidth, true);
+      } else if (asideRef.current) {
+        asideRef.current.style.width = `${useMoteStore.getState().sidebarWidth}px`;
       }
     };
 
     const onPointerUp = () => finish(true);
 
-    resizeCleanupRef.current?.();
     resizeCleanupRef.current = () => finish(false);
 
     window.addEventListener("pointermove", onPointerMove);
@@ -353,15 +370,39 @@ export function Sidebar() {
 
   return (
     <aside
+      ref={asideRef}
       aria-label={t("sidebar.aria")}
       style={{ width: `${sidebarWidth}px` }}
       className="relative flex h-full shrink-0 select-none flex-col border-r border-[var(--mote-border)] bg-[var(--mote-sidebar)]"
     >
-      {/* 顶部 macOS 红绿灯留白 + 窗口拖拽区 + 收起边栏按钮 */}
+      {/* 顶部 macOS 红绿灯留白 + 后退/前进导航 + 窗口拖拽区 + 收起边栏按钮 */}
       <div
         data-tauri-drag-region
-        className="flex h-[42px] shrink-0 items-center justify-end pl-[76px] pr-2.5"
+        className="flex h-[42px] shrink-0 items-center justify-between pl-[74px] pr-2.5"
       >
+        <div className="flex items-center gap-0.5">
+          <button
+            type="button"
+            disabled={!canGoBack}
+            onClick={() => void goBack()}
+            title={t("nav.back")}
+            aria-label={t("nav.back")}
+            className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--mote-text-muted)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)] disabled:pointer-events-none disabled:opacity-30"
+          >
+            <ChevronLeft className="h-4 w-4" strokeWidth={1.8} />
+          </button>
+          <button
+            type="button"
+            disabled={!canGoForward}
+            onClick={() => void goForward()}
+            title={t("nav.forward")}
+            aria-label={t("nav.forward")}
+            className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--mote-text-muted)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)] disabled:pointer-events-none disabled:opacity-30"
+          >
+            <ChevronRight className="h-4 w-4" strokeWidth={1.8} />
+          </button>
+        </div>
+
         <button
           type="button"
           onClick={() => setSidebarOpen(false)}
@@ -677,7 +718,7 @@ export function Sidebar() {
       </div>
     </aside>
   );
-}
+});
 
 function TopicSidebarRow({
   item,

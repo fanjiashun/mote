@@ -1,9 +1,13 @@
 pub mod config;
+pub mod docx;
+pub mod docx_template;
 pub mod embedder;
 pub mod error;
 pub mod frontmatter;
+pub mod history;
 pub mod import;
 pub mod index;
+pub mod learning;
 pub mod llm;
 pub mod local_asr;
 pub mod local_embed;
@@ -11,21 +15,46 @@ pub mod model;
 pub mod organize;
 pub mod query_parser;
 pub mod storage;
+pub mod styles;
 pub mod templates;
 pub mod tokenizer;
 pub mod vault;
 pub mod watcher;
 
 pub use config::{
-    config_file_path, default_vault_path, models_cache_dir, resolve_vault_path, AsrPreset,
-    EmbeddingPreset, GlobalConfig, ThemeMode,
+    config_file_path, default_vault_path, merge_hotwords, models_cache_dir, resolve_vault_path,
+    AsrPreset, EmbeddingPreset, GlobalConfig, ThemeMode, WritingStyle,
+};
+pub use docx::{
+    extract_docx_content_from_bytes, extract_docx_content_from_path, extract_docx_text_from_path,
+    extract_markdown_from_docx_xml, render_markdown_to_docx, render_markdown_to_docx_with_chrome,
+    sanitize_docx_filename, ExtractedDocxContent,
+};
+pub use docx_template::{
+    analyze_docx_template_bytes, build_docx_slot_alignment_prompt,
+    build_markdown_structure_from_docx_layout, fill_docx_template_from_markdown,
+    sanitize_docx_master_bytes, DocxCellLayout, DocxCellRole, DocxDynamicTableGroup,
+    DocxRowKind, DocxRowLayout, DocxTableLayout, DocxTemplateLayout,
 };
 pub use embedder::{Embedder, LocalLexicalEmbedder};
 pub use error::{MoteError, Result};
+pub use history::{
+    close_note_session_with_conn, compute_char_delta, get_revision_detail, history_db_path,
+    list_note_revisions, list_recent_revisions, purge_note_history_with_conn,
+    record_revision_with_conn, HistoryRecorder, NoteRevisionDetail, NoteRevisionSummary,
+    RecordRevisionInput, RevisionSource, MAX_REVISIONS_PER_NOTE, SESSION_MERGE_WINDOW_SECS,
+};
 pub use import::ExtractedDirClues;
 pub use index::{
     new_shared_vector_cache, AuditNoteRow, IndexDb, NoteTopicBatchUpdate, SharedVectorCache,
     VectorMatrixCache,
+};
+pub use learning::{
+    build_learned_preferences_prompt, clear_learned_preferences, confirm_learned_preference,
+    delete_learned_preference, extract_comparable_document, has_meaningful_edit,
+    learn_from_exported_document, list_learned_preferences, load_draft_snapshot,
+    purge_draft_snapshot, save_draft_snapshot, DraftSnapshot, LearnedPreference, LearningOutcome,
+    PreferenceCategory, PreferenceStatus, AUTO_PROMOTE_MIN_HITS,
 };
 pub use llm::{
     AiOrganizeSuggestion, ChatMessage, LlmClient, LlmConnectionTestResult, RemoteHttpEmbedder,
@@ -37,7 +66,8 @@ pub use local_asr::{
     parse_hotwords_prompt, parse_transcript_markdown, parse_transcription_response,
     AsrConnectionTestResult, AsrDownloadProgress, AsrHardwareCheck, AsrModelStatus, AsrPresetInfo,
     AsrPresetsSnapshot, AsrSmokeTestResult, FbankExtractor, LocalAsrManager, RemoteAsrClient,
-    SileroVadStream, SystemHardwareSummary, VadConfig, VadSegment,
+    SileroVadStream, SystemHardwareSummary, TranscribeProgressUpdate, VadConfig, VadSegment,
+    TRANSCRIBE_CANCELLED_MARKER,
 };
 pub use local_embed::{
     ActiveEmbeddingStatus, IdleManagedEmbedder, LocalModelManager, LocalModelPresetInfo,
@@ -58,12 +88,22 @@ pub use model::{
 pub use organize::infer_note_kind;
 pub use query_parser::{parse_natural_query, ParsedNaturalQuery};
 pub use storage::release_unused_heap_memory;
+pub use styles::{
+    builtin_writing_styles, delete_writing_style, format_writing_style_directive,
+    is_builtin_style_id, list_writing_styles, reset_builtin_writing_style, resolve_writing_style,
+    save_writing_style, SaveWritingStyleInput, WritingStyleItem, DEFAULT_STYLE_ID,
+};
 pub use templates::{
-    apply_summary_to_body, build_meeting_summary_messages, build_summary_messages, delete_template,
-    ensure_builtin_templates, extract_user_notes_without_summary, format_segments_for_prompt,
-    generate_meeting_summary_streaming, get_template, list_templates, reset_builtin_template,
-    save_template, split_transcript_chunks, MeetingTemplate, SaveTemplateInput, SummaryApplyMode,
-    SUMMARY_END_MARKER, SUMMARY_START_MARKER,
+    apply_summary_to_body, build_meeting_summary_messages, build_summary_messages,
+    build_summary_messages_with_meta, build_summary_messages_with_options, delete_template,
+    distill_template_from_sample, distill_template_from_sample_full,
+    distill_template_from_sample_with_chrome, distill_template_heuristic, ensure_builtin_templates,
+    extract_user_notes_without_summary, format_segments_for_prompt,
+    generate_meeting_summary_streaming, generate_meeting_summary_streaming_with_meta,
+    generate_meeting_summary_streaming_with_options, get_template, list_templates,
+    load_template_docx_master, reset_builtin_template, save_template, split_transcript_chunks,
+    strip_transcript_timestamps, DistilledTemplateDraft, DocumentGenerationOptions,
+    MeetingTemplate, SaveTemplateInput, SummaryApplyMode, SUMMARY_END_MARKER, SUMMARY_START_MARKER,
 };
 pub use vault::Vault;
 pub use watcher::{VaultChangeEvent, VaultWatcher};

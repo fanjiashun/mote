@@ -1,8 +1,12 @@
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
+    if Path::new("../dist/index.html").exists() {
+        println!("cargo:rerun-if-changed=../dist/index.html");
+    }
+
     #[cfg(target_os = "macos")]
     compile_macos_audio_bridge();
 
@@ -18,7 +22,9 @@ fn compile_macos_audio_bridge() {
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let swift_src = manifest_dir.join("swift").join("MoteAudioBridge.swift");
+    let dialog_swift_src = manifest_dir.join("swift").join("MoteMacDialog.swift");
     println!("cargo:rerun-if-changed={}", swift_src.display());
+    println!("cargo:rerun-if-changed={}", dialog_swift_src.display());
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let static_lib = out_dir.join("libmote_audio_bridge.a");
@@ -59,20 +65,27 @@ fn compile_macos_audio_bridge() {
         ])
         .arg(&static_lib)
         .arg(&swift_src)
+        .arg(&dialog_swift_src)
         .status()
-        .expect("无法调用 swiftc 编译 MoteAudioBridge.swift，请确认已安装 Xcode Command Line Tools");
+        .expect("无法调用 swiftc 编译 MoteAudioBridge.swift / MoteMacDialog.swift，请确认已安装 Xcode Command Line Tools");
 
     if !status.success() {
-        panic!("swiftc 编译 MoteAudioBridge.swift 失败，退出码: {:?}", status.code());
+        panic!(
+            "swiftc 编译 MoteAudioBridge.swift / MoteMacDialog.swift 失败，退出码: {:?}",
+            status.code()
+        );
     }
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=mote_audio_bridge");
 
-    // 链接 macOS 音频与基础系统框架
+    // 链接 macOS 音频、对话框与基础系统框架
     println!("cargo:rustc-link-lib=framework=CoreAudio");
     println!("cargo:rustc-link-lib=framework=AVFoundation");
     println!("cargo:rustc-link-lib=framework=AudioToolbox");
+    println!("cargo:rustc-link-lib=framework=AppKit");
+    println!("cargo:rustc-link-lib=framework=PDFKit");
+    println!("cargo:rustc-link-lib=framework=UniformTypeIdentifiers");
     println!("cargo:rustc-link-lib=framework=Foundation");
 
     // 链接 Swift 运行时搜索路径（兼容 Xcode / CommandLineTools 两种工具链）

@@ -1,7 +1,39 @@
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::Instant;
 
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+
+const TOGGLE_RECORDING_DEBOUNCE_MS: u64 = 500;
+static PROCESS_START: OnceLock<Instant> = OnceLock::new();
+static LAST_TOGGLE_RECORDING_MS: AtomicU64 = AtomicU64::new(0);
+
+fn monotonic_millis() -> u64 {
+    let start = PROCESS_START.get_or_init(Instant::now);
+    start.elapsed().as_millis().min(u64::MAX as u128 - 1) as u64
+}
+
+fn allow_toggle_recording_at(now_ms: u64, last_slot: &AtomicU64) -> bool {
+    // 存入 now_ms + 1，使 0 专用于表示「从未触发」
+    let stamped = now_ms.saturating_add(1);
+    let mut prev = last_slot.load(Ordering::Acquire);
+    loop {
+        if prev != 0 && stamped.saturating_sub(prev) < TOGGLE_RECORDING_DEBOUNCE_MS {
+            return false;
+        }
+        match last_slot.compare_exchange_weak(
+            prev,
+            stamped,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => prev = actual,
+        }
+    }
+}
 
 /// 切换预热常驻的 `quick-capture` 速记浮窗显隐
 pub fn toggle_quick_capture(app: &AppHandle) {
@@ -48,6 +80,37 @@ pub fn trigger_quick_search(app: &AppHandle) {
         let _ = win.show();
         let _ = win.set_focus();
         let _ = win.emit("open-quick-search", serde_json::json!({}));
+    }
+}
+
+/// 呼出主窗口并根据当前录音状态触发开始或停止录制（内置 500ms 原子防抖，防连点并发建空白笔记）
+pub fn trigger_toggle_recording(app: &AppHandle) {
+    if !allow_toggle_recording_at(monotonic_millis(), &LAST_TOGGLE_RECORDING_MS) {
+        return;
+    }
+
+    let tray_state = app
+        .try_state::<crate::state::AppState>()
+        .map(|st| st.recording.tray_state())
+        .unwrap_or(crate::tray::TrayRecordingState::Idle);
+
+    let Some(win) = app.get_webview_window("main") else {
+        return;
+    };
+    let _ = win.unminimize();
+    let _ = win.show();
+    let _ = win.set_focus();
+
+    match tray_state {
+        crate::tray::TrayRecordingState::Idle => {
+            let _ = win.emit("tray-start-recording", serde_json::json!({}));
+        }
+        crate::tray::TrayRecordingState::Recording | crate::tray::TrayRecordingState::Paused => {
+            let _ = win.emit("tray-stop-recording", serde_json::json!({}));
+        }
+        crate::tray::TrayRecordingState::Starting | crate::tray::TrayRecordingState::Stopping => {
+            // 过渡态仅唤起主窗口，避免重复触发
+        }
     }
 }
 
@@ -211,5 +274,19 @@ mod tests {
         assert!(parse_shortcut("Cmd+Shift+M").is_ok());
         assert!(parse_shortcut("").is_err());
         assert!(parse_shortcut("NotARealKeyCombo+++").is_err());
+    }
+
+    #[test]
+    fn toggle_recording_debounce_blocks_within_500ms_and_allows_after() {
+        let slot = AtomicU64::new(0);
+        // 首次触发（哪怕时间点为 0ms）也应放行
+        assert!(allow_toggle_recording_at(0, &slot));
+        // 500ms 窗口内连续触发被拦截
+        assert!(!allow_toggle_recording_at(100, &slot));
+        assert!(!allow_toggle_recording_at(499, &slot));
+        // 满 500ms 放行，并开启新一轮 500ms 窗口
+        assert!(allow_toggle_recording_at(500, &slot));
+        assert!(!allow_toggle_recording_at(999, &slot));
+        assert!(allow_toggle_recording_at(1000, &slot));
     }
 }

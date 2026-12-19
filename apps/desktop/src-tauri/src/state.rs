@@ -9,8 +9,8 @@ use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
 use mote_core::config::{expand_tilde, AsrPreset, EmbeddingPreset};
 use mote_core::local_asr::LocalAsrManager;
 use mote_core::{
-    detect_system_hardware, Embedder, GlobalConfig, IndexDb, LocalModelManager, SharedVectorCache,
-    Vault, VaultWatcher,
+    detect_system_hardware, Embedder, GlobalConfig, HistoryRecorder, IndexDb, LocalModelManager,
+    SharedVectorCache, Vault, VaultWatcher,
 };
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -309,9 +309,11 @@ pub struct AppState {
     pub watcher_active: AtomicBool,
     pub recording: Arc<RecordingManager>,
     pub asr_manager: Mutex<Arc<LocalAsrManager>>,
+    pub retranscribe_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub reindex_generation: Arc<AtomicU64>,
     pub reindex_cancel: Mutex<Arc<AtomicBool>>,
     pub backfill_worker: EmbeddingBackfillWorker,
+    pub history: HistoryRecorder,
     pub updater: Arc<UpdateManager>,
 }
 
@@ -474,6 +476,26 @@ impl AppState {
             .lock()
             .map_err(|_| "ASR 状态锁异常，请重试".to_string())?;
         Ok(Arc::clone(&guard))
+    }
+
+    pub fn register_retranscribe_cancel(&self, key: String) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut map) = self.retranscribe_cancels.lock() {
+            if let Some(prev) = map.insert(key, Arc::clone(&flag)) {
+                prev.store(true, Ordering::Release);
+            }
+        }
+        flag
+    }
+
+    pub fn cancel_retranscribe(&self, key: &str) -> bool {
+        if let Ok(map) = self.retranscribe_cancels.lock() {
+            if let Some(flag) = map.get(key) {
+                flag.store(true, Ordering::Release);
+                return true;
+            }
+        }
+        false
     }
 
     pub fn refresh_asr_manager(&self, config: &GlobalConfig) {

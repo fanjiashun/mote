@@ -18,8 +18,16 @@ import type {
   ClassificationRules,
   EcosystemStatus,
   EmbeddingPreset,
+  ExportDocxResult,
+  DistilledTemplateDraft,
+  DocxTemplateLayout,
+  ExtractedSampleDocument,
+  NoteRevisionDetail,
+  NoteRevisionSummary,
+  RevisionSource,
   GlobalConfig,
   InstallSkillResult,
+  LearnedPreference,
   LlmConnectionTestResult,
   MarkStreamSourceResult,
   MeetingTemplate,
@@ -31,9 +39,11 @@ import type {
   RelatedNotesResult,
   SaveAttachmentResult,
   SaveTemplateInput,
+  SaveWritingStyleInput,
   SearchHit,
   SearchNotesParams,
   StopRecordingResult,
+  ImportRecordingResult,
   StreamCard,
   StreamMergeProposal,
   StreamPage,
@@ -45,6 +55,8 @@ import type {
   TranscriptResponse,
   UndoAuditResult,
   UpdateStateDto,
+  WritingStyle,
+  WritingStyleItem,
 } from "@/types/mote";
 import { normalizeTopicList } from "@/types/mote";
 import type { StreamExplorerData } from "@/types/explorer";
@@ -211,7 +223,11 @@ export function resolveAudioUrl(audioPath: string, vaultPath?: string): string {
   }
 
   // 若调用时尚未传入 vaultPath，但后端返回的是绝对路径（如 getNoteTranscript）
-  if (trimmed.startsWith("/") && !trimmed.includes("..")) {
+  if (
+    trimmed.startsWith("/") &&
+    !trimmed.includes("..") &&
+    !trimmed.includes("\0")
+  ) {
     return convertFileSrc(trimmed);
   }
   return "";
@@ -224,6 +240,7 @@ export function resolveAudioUrl(audioPath: string, vaultPath?: string): string {
 export function subscribeEvent<T = unknown>(
   eventName: string,
   handler: (payload: T) => void,
+  onError?: (err: unknown) => void,
 ): () => void {
   let disposed = false;
   let unlisten: UnlistenFn | null = null;
@@ -245,8 +262,11 @@ export function subscribeEvent<T = unknown>(
         unlisten = fn;
       }
     })
-    .catch(() => {
-      // 忽略事件注册异常
+    .catch((err) => {
+      console.warn(`[Mote] subscribeEvent("${eventName}") failed:`, err);
+      if (!disposed) {
+        onError?.(err);
+      }
     });
 
   return () => {
@@ -338,6 +358,7 @@ export const moteApi = {
     body: string;
     title?: string | null;
     expectedVersion?: number | null;
+    revisionSource?: RevisionSource | null;
   }): Promise<Note> {
     if (isTauriEnv()) {
       return invoke<Note>("update_note_content", {
@@ -345,9 +366,55 @@ export const moteApi = {
         body: input.body,
         title: input.title ?? null,
         expectedVersion: input.expectedVersion ?? null,
+        revisionSource: input.revisionSource ?? null,
       });
     }
     return (await getMockApi()).updateNoteContent(input);
+  },
+
+  async listNoteRevisions(params: {
+    noteId: string;
+    limit?: number;
+  }): Promise<NoteRevisionSummary[]> {
+    if (isTauriEnv()) {
+      return invoke<NoteRevisionSummary[]>("list_note_revisions", {
+        noteId: params.noteId,
+        limit: params.limit ?? null,
+      });
+    }
+    return (await getMockApi()).listNoteRevisions(params);
+  },
+
+  async getNoteRevisionDetail(revisionId: number): Promise<NoteRevisionDetail | null> {
+    if (isTauriEnv()) {
+      return invoke<NoteRevisionDetail | null>("get_note_revision_detail", {
+        revisionId,
+      });
+    }
+    return (await getMockApi()).getNoteRevisionDetail(revisionId);
+  },
+
+  async restoreNoteRevision(params: {
+    noteId: string;
+    revisionId: number;
+    restoreTarget?: "before" | "after";
+  }): Promise<Note> {
+    if (isTauriEnv()) {
+      return invoke<Note>("restore_note_revision", {
+        noteId: params.noteId,
+        revisionId: params.revisionId,
+        restoreTarget: params.restoreTarget ?? "after",
+      });
+    }
+    return (await getMockApi()).restoreNoteRevision(params);
+  },
+
+  async closeNoteHistorySession(noteId: string): Promise<void> {
+    if (isTauriEnv()) {
+      await invoke("close_note_history_session", { noteId });
+      return;
+    }
+    await (await getMockApi()).closeNoteHistorySession(noteId);
   },
 
   async organizeNote(input: {
@@ -777,6 +844,27 @@ export const moteApi = {
     await (await getMockApi()).revealNoteInFinder(id, inTrash);
   },
 
+  async exportNoteToDocx(params: {
+    noteId?: string | null;
+    title?: string | null;
+    body?: string | null;
+    revealInFinder?: boolean;
+    exportScope?: "generated" | "notes" | "all";
+    templateId?: string | null;
+  }): Promise<ExportDocxResult> {
+    if (isTauriEnv()) {
+      return invoke<ExportDocxResult>("export_note_to_docx", {
+        noteId: params.noteId ?? null,
+        title: params.title ?? null,
+        body: params.body ?? null,
+        revealInFinder: params.revealInFinder ?? true,
+        exportScope: params.exportScope ?? "all",
+        templateId: params.templateId ?? null,
+      });
+    }
+    return (await getMockApi()).exportNoteToDocx(params);
+  },
+
   async testLlmConnection(params: {
     baseUrl: string;
     apiKey?: string | null;
@@ -898,6 +986,19 @@ export const moteApi = {
     return (await getMockApi()).retranscribeNoteRecording(params);
   },
 
+  async cancelRetranscribeNoteRecording(params: {
+    noteId: string;
+    recordingId: string;
+  }): Promise<boolean> {
+    if (isTauriEnv()) {
+      return invoke<boolean>("cancel_retranscribe_note_recording", {
+        noteId: params.noteId,
+        recordingId: params.recordingId,
+      });
+    }
+    return (await getMockApi()).cancelRetranscribeNoteRecording(params);
+  },
+
   async checkAudioPermissions(): Promise<AudioPermissionStatus> {
     if (isTauriEnv()) {
       return invoke<AudioPermissionStatus>("check_audio_permissions");
@@ -974,6 +1075,26 @@ export const moteApi = {
     return (await getMockApi()).deleteNoteRecording(params);
   },
 
+  async pickAudioFile(): Promise<string | null> {
+    if (isTauriEnv()) {
+      return invoke<string | null>("pick_audio_file");
+    }
+    return (await getMockApi()).pickAudioFile();
+  },
+
+  async importNoteRecording(params: {
+    noteId: string;
+    sourcePath: string;
+  }): Promise<ImportRecordingResult> {
+    if (isTauriEnv()) {
+      return invoke<ImportRecordingResult>("import_note_recording", {
+        noteId: params.noteId,
+        sourcePath: params.sourcePath,
+      });
+    }
+    return (await getMockApi()).importNoteRecording(params);
+  },
+
   async listMeetingTemplates(): Promise<MeetingTemplate[]> {
     if (isTauriEnv()) {
       return invoke<MeetingTemplate[]>("list_meeting_templates");
@@ -1002,11 +1123,45 @@ export const moteApi = {
     return (await getMockApi()).resetBuiltinTemplate(id);
   },
 
+  async extractSampleDocumentText(params: {
+    filename: string;
+    base64Data: string;
+  }): Promise<ExtractedSampleDocument> {
+    if (isTauriEnv()) {
+      return invoke<ExtractedSampleDocument>("extract_sample_document_text", {
+        filename: params.filename,
+        base64Data: params.base64Data,
+      });
+    }
+    return (await getMockApi()).extractSampleDocumentText(params);
+  },
+
+  async distillTemplateFromSample(params: {
+    sampleText: string;
+    filenameHint?: string | null;
+    headerText?: string | null;
+    footerText?: string | null;
+    docxLayout?: DocxTemplateLayout | null;
+  }): Promise<DistilledTemplateDraft> {
+    if (isTauriEnv()) {
+      return invoke<DistilledTemplateDraft>("distill_template_from_sample", {
+        sampleText: params.sampleText,
+        filenameHint: params.filenameHint ?? null,
+        headerText: params.headerText ?? null,
+        footerText: params.footerText ?? null,
+        docxLayout: params.docxLayout ?? null,
+      });
+    }
+    return (await getMockApi()).distillTemplateFromSample(params);
+  },
+
   async generateMeetingSummary(params: {
     noteId: string;
     recordingId: string;
     templateId: string;
     applyMode?: SummaryApplyMode | null;
+    writingStyle?: WritingStyle | null;
+    includeUserNotes?: boolean;
   }): Promise<Note> {
     if (isTauriEnv()) {
       return invoke<Note>("generate_meeting_summary", {
@@ -1014,9 +1169,68 @@ export const moteApi = {
         recordingId: params.recordingId,
         templateId: params.templateId,
         applyMode: params.applyMode ?? "replace-summary-block",
+        writingStyle: params.writingStyle ?? null,
+        includeUserNotes: params.includeUserNotes ?? true,
       });
     }
     return (await getMockApi()).generateMeetingSummary(params);
+  },
+
+  async listLearnedPreferences(): Promise<LearnedPreference[]> {
+    if (isTauriEnv()) {
+      return invoke<LearnedPreference[]>("list_learned_preferences");
+    }
+    return (await getMockApi()).listLearnedPreferences();
+  },
+
+  async listWritingStyles(): Promise<WritingStyleItem[]> {
+    if (isTauriEnv()) {
+      return invoke<WritingStyleItem[]>("list_writing_styles");
+    }
+    return (await getMockApi()).listWritingStyles();
+  },
+
+  async saveWritingStyle(input: SaveWritingStyleInput): Promise<WritingStyleItem> {
+    if (isTauriEnv()) {
+      return invoke<WritingStyleItem>("save_writing_style", { input });
+    }
+    return (await getMockApi()).saveWritingStyle(input);
+  },
+
+  async deleteWritingStyle(id: string): Promise<WritingStyleItem[]> {
+    if (isTauriEnv()) {
+      return invoke<WritingStyleItem[]>("delete_writing_style", { id });
+    }
+    return (await getMockApi()).deleteWritingStyle(id);
+  },
+
+  async resetBuiltinWritingStyle(id: string): Promise<WritingStyleItem> {
+    if (isTauriEnv()) {
+      return invoke<WritingStyleItem>("reset_builtin_writing_style", { id });
+    }
+    return (await getMockApi()).resetBuiltinWritingStyle(id);
+  },
+
+  async confirmLearnedPreference(id: string): Promise<LearnedPreference[]> {
+    if (isTauriEnv()) {
+      return invoke<LearnedPreference[]>("confirm_learned_preference", { id });
+    }
+    return (await getMockApi()).confirmLearnedPreference(id);
+  },
+
+  async deleteLearnedPreference(id: string): Promise<LearnedPreference[]> {
+    if (isTauriEnv()) {
+      return invoke<LearnedPreference[]>("delete_learned_preference", { id });
+    }
+    return (await getMockApi()).deleteLearnedPreference(id);
+  },
+
+  async clearLearnedPreferences(): Promise<void> {
+    if (isTauriEnv()) {
+      await invoke<void>("clear_learned_preferences");
+      return;
+    }
+    await (await getMockApi()).clearLearnedPreferences();
   },
 
   async getAppInfo(): Promise<AppInfoDto> {

@@ -63,7 +63,11 @@ pub fn graceful_shutdown(app: &AppHandle) {
         }
     }
 
+    // 等待任何由前端 `stop_card_recording` 触发且仍在 `attach_recording` 落盘途中的挂载完成
+    state.recording.wait_for_finishing_attachments();
+
     state.backfill_worker.shutdown();
+    state.history.shutdown();
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -174,9 +178,11 @@ pub fn run() {
                 watcher_active: AtomicBool::new(watcher_active),
                 recording: Arc::new(audio::RecordingManager::new()),
                 asr_manager: Mutex::new(asr_manager),
+                retranscribe_cancels: Arc::new(Mutex::new(std::collections::HashMap::new())),
                 reindex_generation: Arc::new(AtomicU64::new(0)),
                 reindex_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
                 backfill_worker,
+                history: mote_core::HistoryRecorder::new(),
                 updater: Arc::new(updater::UpdateManager::new(current_version)),
             });
 
@@ -212,6 +218,7 @@ pub fn run() {
             commands::get_note,
             commands::get_trashed_note,
             commands::reveal_note_in_finder,
+            commands::export_note_to_docx,
             commands::create_note,
             commands::update_note_content,
             commands::organize_note,
@@ -261,12 +268,29 @@ pub fn run() {
             commands::get_active_recording_state,
             commands::get_note_transcript,
             commands::delete_note_recording,
+            commands::pick_audio_file,
+            commands::import_note_recording,
             commands::retranscribe_note_recording,
+            commands::cancel_retranscribe_note_recording,
             commands::list_meeting_templates,
             commands::save_meeting_template,
             commands::delete_meeting_template,
             commands::reset_builtin_template,
+            commands::extract_sample_document_text,
+            commands::distill_template_from_sample,
             commands::generate_meeting_summary,
+            commands::list_writing_styles,
+            commands::save_writing_style,
+            commands::delete_writing_style,
+            commands::reset_builtin_writing_style,
+            commands::list_learned_preferences,
+            commands::confirm_learned_preference,
+            commands::delete_learned_preference,
+            commands::clear_learned_preferences,
+            commands::list_note_revisions,
+            commands::get_note_revision_detail,
+            commands::restore_note_revision,
+            commands::close_note_history_session,
             commands::get_app_info,
             commands::get_update_state,
             commands::check_for_updates,

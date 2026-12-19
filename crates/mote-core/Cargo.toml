@@ -12,6 +12,7 @@ local-onnx = ["dep:fastembed", "dep:ort", "dep:tokenizers"]
 base64.workspace = true
 chrono.workspace = true
 dirs.workspace = true
+flate2.workspace = true
 fastembed = { workspace = true, optional = true }
 hound.workspace = true
 jieba-rs.workspace = true

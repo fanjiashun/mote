@@ -104,15 +104,128 @@ pub struct GlobalConfig {
     /// 可选 ASR 热词 / 专业术语提示词（同时支持云端 API prompt 与本地高精度 Fun-ASR-Nano 热词注入）
     #[serde(default)]
     pub asr_api_prompt: Option<String>,
-    /// 会议录音整理纪要默认模板 ID
+    /// 文档生成默认模板 ID
     #[serde(default = "default_recording_template")]
     pub recording_default_template: String,
+    /// 文档生成默认输出文风 ID（支持内置 balanced/formal/conversational/professional 或自定义 style-* ID）
+    #[serde(default = "default_writing_style")]
+    pub document_writing_style: String,
     /// 启动时自动静默检查软件更新（默认开启）
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
     /// 用户主动忽略提醒的更新版本号（如 "0.2.0"）
     #[serde(default)]
     pub ignored_update_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum WritingStyle {
+    /// 平衡清晰（默认）：自然书面语，适合多数常规同步与通用文档
+    #[default]
+    Balanced,
+    /// 正式商务：措辞严谨克制、完整书面句式，适合直接发给客户或汇报
+    Formal,
+    /// 自然口语：保留沟通节奏与亲和力、减少公文腔，适合内部交流与个人思路整理
+    Conversational,
+    /// 专业严谨：强保留专有名词、技术参数、量化指标与严谨因果，适合技术/方案文档
+    Professional,
+}
+
+impl WritingStyle {
+    pub fn from_opt_str(raw: Option<&str>) -> Option<Self> {
+        let s = raw?.trim().to_ascii_lowercase();
+        match s.as_str() {
+            "balanced" => Some(Self::Balanced),
+            "formal" => Some(Self::Formal),
+            "conversational" | "casual" => Some(Self::Conversational),
+            "professional" | "technical" => Some(Self::Professional),
+            _ => None,
+        }
+    }
+
+    pub fn display_name_zh(self) -> &'static str {
+        match self {
+            Self::Balanced => "平衡清晰",
+            Self::Formal => "正式商务",
+            Self::Conversational => "自然口语",
+            Self::Professional => "专业严谨",
+        }
+    }
+
+    pub fn prompt_directive(self) -> &'static str {
+        match self {
+            Self::Balanced => {
+                "【输出文风：平衡清晰】采用自然、干净、条理清晰的书面中文，客观简洁，既不生硬官僚也不过度口语化。"
+            }
+            Self::Formal => {
+                "【输出文风：正式商务】采用严谨、克制、得体的正式商务书面语，主谓结构完整，避免口语词、情绪化表达或随意缩写，确保可直接通过邮件发给客户或作为正式汇报文档。"
+            }
+            Self::Conversational => {
+                "【输出文风：自然口语】采用轻松、真诚、贴近真人沟通的自然表达，保留说话人的核心语气、生动比喻与交流温度，避免生硬的套话和公文腔，同时去除无意义的口水词和重复。"
+            }
+            Self::Professional => {
+                "【输出文风：专业严谨】采用高度专业、精确的行业/技术书面语，严格保留专有名词、英文缩写、数据指标、边界条件与因果推演，表述精确无歧义，杜绝笼统概括。"
+            }
+        }
+    }
+}
+
+const MAX_HOTWORDS_COUNT: usize = 80;
+const MAX_HOTWORDS_TOTAL_CHARS: usize = 600;
+
+/// 将新确认的专有名词术语安全合并进现有 ASR 热词提示词（大小写不敏感去重，最多保留 80 条且总字符数 ≤ 600）
+pub fn merge_hotwords(existing: Option<&str>, new_terms: &[String]) -> Option<String> {
+    let mut ordered: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for raw in existing
+        .unwrap_or_default()
+        .split([',', '，', ';', '；', '\n', '、'])
+    {
+        let term = raw.trim();
+        if term.is_empty() {
+            continue;
+        }
+        if seen.insert(term.to_ascii_lowercase()) {
+            ordered.push(term.to_string());
+        }
+    }
+
+    for raw in new_terms {
+        let term = raw.trim();
+        if term.is_empty() || term.chars().count() > 40 {
+            continue;
+        }
+        let key = term.to_ascii_lowercase();
+        if seen.insert(key) {
+            ordered.push(term.to_string());
+        }
+    }
+
+    let mut bounded: Vec<String> = Vec::new();
+    let mut total_chars = 0usize;
+    for term in ordered {
+        if bounded.len() >= MAX_HOTWORDS_COUNT {
+            break;
+        }
+        let sep_len = if bounded.is_empty() { 0 } else { 2 }; // ", "
+        let term_chars = term.chars().count();
+        if total_chars + sep_len + term_chars > MAX_HOTWORDS_TOTAL_CHARS {
+            if bounded.is_empty() {
+                continue;
+            }
+            break;
+        }
+        total_chars += sep_len + term_chars;
+        bounded.push(term);
+    }
+
+    if bounded.is_empty() {
+        None
+    } else {
+        Some(bounded.join(", "))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -192,6 +305,10 @@ fn default_recording_template() -> String {
     "meeting-standard".to_string()
 }
 
+fn default_writing_style() -> String {
+    "balanced".to_string()
+}
+
 fn default_auto_check_updates() -> bool {
     true
 }
@@ -229,6 +346,7 @@ impl Default for GlobalConfig {
             asr_api_model: None,
             asr_api_prompt: None,
             recording_default_template: default_recording_template(),
+            document_writing_style: default_writing_style(),
             auto_check_updates: default_auto_check_updates(),
             ignored_update_version: None,
         }
@@ -447,5 +565,22 @@ trash_retention_days = 14
             decoded.masked().asr_api_key.as_deref(),
             Some("sk-p***3456")
         );
+    }
+
+    #[test]
+    fn merge_hotwords_enforces_count_and_total_char_limits() {
+        // 1. 超过 80 条短词：严格截断至 80 条
+        let short_terms: Vec<String> = (0..120).map(|i| format!("T{:02}", i)).collect();
+        let merged = merge_hotwords(None, &short_terms).unwrap();
+        let parts: Vec<&str> = merged.split(", ").collect();
+        assert_eq!(parts.len(), 80);
+        assert!(merged.chars().count() <= 600);
+
+        // 2. 较长术语：严格控制在 600 字符以内
+        let long_terms: Vec<String> = (0..60).map(|i| format!("企业级专业术语编号{:02}", i)).collect();
+        let merged_long = merge_hotwords(Some("Mote"), &long_terms).unwrap();
+        assert!(merged_long.starts_with("Mote"));
+        assert!(merged_long.chars().count() <= 600);
+        assert!(merged_long.split(", ").count() <= 80);
     }
 }

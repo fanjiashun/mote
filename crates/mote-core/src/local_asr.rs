@@ -5,6 +5,7 @@ use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 #[cfg(feature = "local-onnx")]
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,6 +21,23 @@ use crate::model::{AudioTrack, TranscriptSegment};
 pub const ASR_SAMPLE_RATE: usize = 16_000;
 pub const VAD_WINDOW_SAMPLES: usize = 512;
 pub const VAD_CONTEXT_SAMPLES: usize = 64;
+/// 协作取消转写时的标准错误标记（前后端据此区分「用户主动取消」与真实错误）
+pub const TRANSCRIBE_CANCELLED_MARKER: &str = "TRANSCRIBE_CANCELLED";
+
+/// 离线/重转 WAV 文件过程中的实时进度快照（用于驱动前端进度条与流式逐字稿预览）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TranscribeProgressUpdate {
+    /// 已处理音频位置（毫秒）
+    pub processed_ms: u64,
+    /// 音频总时长（毫秒）
+    pub total_ms: u64,
+    /// 进度百分比（0..=100）
+    pub percent: u8,
+    /// 本次增量新识别出的逐字稿片段（心跳更新时为空）
+    pub new_segments: Vec<TranscriptSegment>,
+    /// 截至目前已识别出的累计片段总数
+    pub total_segments: usize,
+}
 const FBANK_NUM_BINS: usize = 80;
 const FBANK_FRAME_LENGTH: usize = 400; // 25ms @ 16kHz
 const FBANK_FRAME_SHIFT: usize = 160; // 10ms @ 16kHz
@@ -2602,6 +2620,41 @@ impl RemoteAsrClient {
 
     /// 将 16kHz f32 mono PCM 编码为 WAV 并以 `multipart/form-data` 提交至云端转写接口（复用连接池 + 429/5xx 指数退避重试）
     pub fn transcribe_pcm_16k(&self, samples: &[f32], language: &str) -> Result<String> {
+        self.transcribe_pcm_16k_cancellable(samples, language, None)
+    }
+
+    /// 可协作取消版本：每次 HTTP 请求、重试前及 100ms 步进退避期间都会检查 `cancel_flag`
+    pub fn transcribe_pcm_16k_cancellable(
+        &self,
+        samples: &[f32],
+        language: &str,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<String> {
+        let is_cancelled = || {
+            cancel_flag
+                .map(|flag| flag.load(Ordering::Acquire))
+                .unwrap_or(false)
+        };
+        let sleep_cancellable = |delay: Duration| -> Result<()> {
+            let step = Duration::from_millis(100);
+            let mut remaining = delay;
+            while !remaining.is_zero() {
+                if is_cancelled() {
+                    return Err(MoteError::Config(TRANSCRIBE_CANCELLED_MARKER.into()));
+                }
+                let slice = remaining.min(step);
+                thread::sleep(slice);
+                remaining = remaining.saturating_sub(slice);
+            }
+            if is_cancelled() {
+                return Err(MoteError::Config(TRANSCRIBE_CANCELLED_MARKER.into()));
+            }
+            Ok(())
+        };
+
+        if is_cancelled() {
+            return Err(MoteError::Config(TRANSCRIBE_CANCELLED_MARKER.into()));
+        }
         if samples.is_empty() {
             return Ok(String::new());
         }
@@ -2618,6 +2671,9 @@ impl RemoteAsrClient {
         const MAX_ATTEMPTS: u32 = 3;
 
         for attempt in 0..MAX_ATTEMPTS {
+            if is_cancelled() {
+                return Err(MoteError::Config(TRANSCRIBE_CANCELLED_MARKER.into()));
+            }
             let mut req = self
                 .agent
                 .post(&self.endpoint)
@@ -2631,6 +2687,9 @@ impl RemoteAsrClient {
 
             match req.send_bytes(&payload) {
                 Ok(resp) => {
+                    if is_cancelled() {
+                        return Err(MoteError::Config(TRANSCRIBE_CANCELLED_MARKER.into()));
+                    }
                     let text = resp
                         .into_string()
                         .map_err(|e| MoteError::Llm(format!("读取云端 ASR 响应失败: {}", e)))?;
@@ -2640,18 +2699,27 @@ impl RemoteAsrClient {
                     if matches!(code, 408 | 429 | 500 | 502 | 503 | 504)
                         && attempt + 1 < MAX_ATTEMPTS =>
                 {
+                    if is_cancelled() {
+                        return Err(MoteError::Config(TRANSCRIBE_CANCELLED_MARKER.into()));
+                    }
                     let retry_after = resp
                         .header("Retry-After")
                         .and_then(|v| v.trim().parse::<u64>().ok())
                         .map(|s| Duration::from_secs(s.clamp(1, 5)));
                     let delay = retry_after
                         .unwrap_or_else(|| Duration::from_millis(300 * (1u64 << attempt)));
-                    thread::sleep(delay);
+                    sleep_cancellable(delay)?;
                 }
                 Err(ureq::Error::Transport(_)) if attempt + 1 < MAX_ATTEMPTS => {
-                    thread::sleep(Duration::from_millis(300 * (1u64 << attempt)));
+                    if is_cancelled() {
+                        return Err(MoteError::Config(TRANSCRIBE_CANCELLED_MARKER.into()));
+                    }
+                    sleep_cancellable(Duration::from_millis(300 * (1u64 << attempt)))?;
                 }
                 Err(ureq::Error::Status(code, resp)) => {
+                    if is_cancelled() {
+                        return Err(MoteError::Config(TRANSCRIBE_CANCELLED_MARKER.into()));
+                    }
                     let err_body = resp.into_string().unwrap_or_default();
                     let preview: String = err_body.trim().chars().take(240).collect();
                     return Err(MoteError::Llm(format!(
@@ -2661,6 +2729,9 @@ impl RemoteAsrClient {
                     )));
                 }
                 Err(ureq::Error::Transport(t)) => {
+                    if is_cancelled() {
+                        return Err(MoteError::Config(TRANSCRIBE_CANCELLED_MARKER.into()));
+                    }
                     return Err(MoteError::Llm(format!(
                         "连接云端 ASR 接口失败 ({}): {}",
                         self.endpoint, t
@@ -3532,6 +3603,8 @@ impl LocalAsrManager {
     /// 读取 WAV 文件并按指定档位转写（流式分块解码 + 流式重采样 + 流式喂 VAD，长录音峰值内存 < 50MB）：
     /// 单声道映射为 `AudioTrack::Mixed`，双声道自动拆分为 `AudioTrack::Me` + `AudioTrack::Other`
     /// 并在转写后执行双轨外放回声去重；云端 API 档位采用有界并发批转写。
+    /// 读取 WAV 文件并按指定档位转写（支持单声道与左右双声道立体声，自动做 Silero VAD 切分与串音去重）：
+    /// 采用固定块流式解码 + 流式重采样，避免长录音一次性解码占满内存。
     pub fn transcribe_wav_file_with_preset(
         &self,
         path: &Path,
@@ -3539,8 +3612,33 @@ impl LocalAsrManager {
         preset: AsrPreset,
         cfg: &GlobalConfig,
     ) -> Result<Vec<TranscriptSegment>> {
+        self.transcribe_wav_file_with_progress(path, language, preset, cfg, None, |_| {})
+    }
+
+    /// 读取 WAV 文件并按指定档位转写，支持协作取消（`cancel_flag`）与实时进度/增量逐字稿回调（`on_progress`）。
+    pub fn transcribe_wav_file_with_progress<F>(
+        &self,
+        path: &Path,
+        language: &str,
+        preset: AsrPreset,
+        cfg: &GlobalConfig,
+        cancel_flag: Option<&AtomicBool>,
+        mut on_progress: F,
+    ) -> Result<Vec<TranscriptSegment>>
+    where
+        F: FnMut(TranscribeProgressUpdate),
+    {
+        let is_cancelled = || {
+            cancel_flag
+                .map(|flag| flag.load(Ordering::Acquire))
+                .unwrap_or(false)
+        };
+
         if preset == AsrPreset::Disabled {
             return Err(MoteError::Config("语音识别已在配置中停用".into()));
+        }
+        if is_cancelled() {
+            return Err(MoteError::Config(TRANSCRIBE_CANCELLED_MARKER.into()));
         }
 
         let mut reader = hound::WavReader::open(path).map_err(|e| {
@@ -3576,10 +3674,16 @@ impl LocalAsrManager {
             }
         }
 
-        const CHUNK_FRAMES: usize = 65_536; // ~1.36s @ 48kHz，单块仅数百 KB
+        let total_frames = reader.duration() as u64;
+        let total_ms = total_frames
+            .saturating_mul(1000)
+            .checked_div(spec.sample_rate as u64)
+            .unwrap_or(0);
+
+        const CHUNK_FRAMES: usize = 65_536; // ~4.1s @ 16kHz / ~1.36s @ 48kHz，单块仅数百 KB
         const FALLBACK_MAX_SAMPLES: usize = ASR_SAMPLE_RATE * 30; // 最多保留 30s 极短/低音量音频兜底
         const REMOTE_ASR_CONCURRENCY: usize = 4;
-        const REMOTE_ASR_BATCH_FLUSH: usize = 16;
+        const REMOTE_ASR_BATCH_FLUSH: usize = 8; // 每 8 段并发刷一次，云端长音频也能快速流式出字
 
         let remote_client = if preset == AsrPreset::RemoteApi {
             Some(RemoteAsrClient::from_config(cfg)?)
@@ -3618,30 +3722,91 @@ impl LocalAsrManager {
 
         let mut all_segments: Vec<TranscriptSegment> = Vec::new();
         let mut pending_remote: Vec<(AudioTrack, VadSegment)> = Vec::new();
+        let mut last_reported_ms: u64 = 0;
+        let mut last_reported_pct: u8 = 0;
+
+        // 启动即刻汇报 0% 进度与总时长，让前端第一时间展示进度条而非静态空白
+        on_progress(TranscribeProgressUpdate {
+            processed_ms: 0,
+            total_ms,
+            percent: 0,
+            new_segments: Vec::new(),
+            total_segments: 0,
+        });
+
+        let calc_percent = |processed_ms: u64| -> u8 {
+            if total_ms == 0 {
+                return 0;
+            }
+            ((processed_ms.min(total_ms).saturating_mul(100)) / total_ms).min(99) as u8
+        };
+
+        let mut emit_progress = |processed_ms: u64,
+                                 new_segments: Vec<TranscriptSegment>,
+                                 total_segments: usize,
+                                 force: bool| {
+            let clamped_ms = if total_ms > 0 {
+                processed_ms.min(total_ms)
+            } else {
+                processed_ms
+            }
+            .max(last_reported_ms);
+            let pct = calc_percent(clamped_ms).max(last_reported_pct);
+            let has_new = !new_segments.is_empty();
+            let progressed_enough =
+                clamped_ms.saturating_sub(last_reported_ms) >= 2000 || pct > last_reported_pct;
+            if force || has_new || progressed_enough {
+                last_reported_ms = clamped_ms;
+                last_reported_pct = pct;
+                on_progress(TranscribeProgressUpdate {
+                    processed_ms: clamped_ms,
+                    total_ms,
+                    percent: pct,
+                    new_segments,
+                    total_segments,
+                });
+            }
+        };
 
         let flush_remote_batch =
             |client: &RemoteAsrClient,
              batch: &mut Vec<(AudioTrack, VadSegment)>,
-             out: &mut Vec<TranscriptSegment>|
+             out: &mut Vec<TranscriptSegment>,
+             emit: &mut dyn FnMut(u64, Vec<TranscriptSegment>, usize, bool)|
              -> Result<()> {
                 if batch.is_empty() {
                     return Ok(());
+                }
+                if is_cancelled() {
+                    batch.clear();
+                    return Err(MoteError::Config(TRANSCRIBE_CANCELLED_MARKER.into()));
                 }
                 let items = std::mem::take(batch);
                 let count = items.len();
                 let worker_count = count.min(REMOTE_ASR_CONCURRENCY);
                 let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                let batch_failed = AtomicBool::new(false);
                 let results: Vec<Mutex<Option<Result<String>>>> =
                     (0..count).map(|_| Mutex::new(None)).collect();
 
                 thread::scope(|s| {
                     for _ in 0..worker_count {
                         s.spawn(|| loop {
+                            if is_cancelled() || batch_failed.load(Ordering::Acquire) {
+                                break;
+                            }
                             let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             if idx >= count {
                                 break;
                             }
-                            let res = client.transcribe_pcm_16k(&items[idx].1.samples, language);
+                            let res = client.transcribe_pcm_16k_cancellable(
+                                &items[idx].1.samples,
+                                language,
+                                cancel_flag,
+                            );
+                            if res.is_err() {
+                                batch_failed.store(true, Ordering::Release);
+                            }
                             if let Ok(mut slot) = results[idx].lock() {
                                 *slot = Some(res);
                             }
@@ -3649,7 +3814,24 @@ impl LocalAsrManager {
                     }
                 });
 
+                if is_cancelled() {
+                    return Err(MoteError::Config(TRANSCRIBE_CANCELLED_MARKER.into()));
+                }
+
+                // 若批内任一 worker 失败触发短路，优先返回其真实错误（而非被短路任务的 None）
+                if batch_failed.load(Ordering::Acquire) {
+                    for slot in results {
+                        if let Some(Err(err)) = slot.into_inner().ok().flatten() {
+                            return Err(err);
+                        }
+                    }
+                    return Err(MoteError::Llm("云端 ASR 并发任务异常中断".into()));
+                }
+
+                let mut newly_added: Vec<TranscriptSegment> = Vec::new();
+                let mut max_end_ms: u64 = 0;
                 for ((track, seg), slot) in items.into_iter().zip(results.into_iter()) {
+                    max_end_ms = max_end_ms.max(seg.end_ms);
                     let text = slot
                         .into_inner()
                         .ok()
@@ -3657,14 +3839,17 @@ impl LocalAsrManager {
                         .ok_or_else(|| MoteError::Llm("云端 ASR 并发任务异常中断".into()))??;
                     let trimmed = text.trim();
                     if !trimmed.is_empty() {
-                        out.push(TranscriptSegment {
+                        let ts = TranscriptSegment {
                             start_ms: seg.start_ms,
                             end_ms: seg.end_ms,
                             track,
                             text: trimmed.to_string(),
-                        });
+                        };
+                        newly_added.push(ts.clone());
+                        out.push(ts);
                     }
                 }
+                emit(max_end_ms, newly_added, out.len(), true);
                 Ok(())
             };
 
@@ -3672,24 +3857,36 @@ impl LocalAsrManager {
             |track: AudioTrack,
              seg: VadSegment,
              pending_remote: &mut Vec<(AudioTrack, VadSegment)>,
-             all_segments: &mut Vec<TranscriptSegment>|
+             all_segments: &mut Vec<TranscriptSegment>,
+             emit: &mut dyn FnMut(u64, Vec<TranscriptSegment>, usize, bool)|
              -> Result<()> {
+                if is_cancelled() {
+                    return Err(MoteError::Config(TRANSCRIBE_CANCELLED_MARKER.into()));
+                }
                 if let Some(ref client) = remote_client {
                     pending_remote.push((track, seg));
                     if pending_remote.len() >= REMOTE_ASR_BATCH_FLUSH {
-                        flush_remote_batch(client, pending_remote, all_segments)?;
+                        flush_remote_batch(client, pending_remote, all_segments, emit)?;
                     }
                 } else {
+                    let seg_end_ms = seg.end_ms;
                     let text =
                         self.transcribe_pcm_16k_for_preset(&seg.samples, language, preset, cfg)?;
+                    if is_cancelled() {
+                        return Err(MoteError::Config(TRANSCRIBE_CANCELLED_MARKER.into()));
+                    }
                     let trimmed = text.trim();
                     if !trimmed.is_empty() {
-                        all_segments.push(TranscriptSegment {
+                        let ts = TranscriptSegment {
                             start_ms: seg.start_ms,
-                            end_ms: seg.end_ms,
+                            end_ms: seg_end_ms,
                             track,
                             text: trimmed.to_string(),
-                        });
+                        };
+                        all_segments.push(ts.clone());
+                        emit(seg_end_ms, vec![ts], all_segments.len(), true);
+                    } else {
+                        emit(seg_end_ms, Vec::new(), all_segments.len(), false);
                     }
                 }
                 Ok(())
@@ -3704,8 +3901,12 @@ impl LocalAsrManager {
                              track_states: &mut [TrackStreamState],
                              resampled_buf: &mut Vec<f32>,
                              pending_remote: &mut Vec<(AudioTrack, VadSegment)>,
-                             all_segments: &mut Vec<TranscriptSegment>|
+                             all_segments: &mut Vec<TranscriptSegment>,
+                             emit: &mut dyn FnMut(u64, Vec<TranscriptSegment>, usize, bool)|
          -> Result<()> {
+            if is_cancelled() {
+                return Err(MoteError::Config(TRANSCRIBE_CANCELLED_MARKER.into()));
+            }
             for (ch_idx, st) in track_states.iter_mut().enumerate() {
                 if raw_tracks[ch_idx].is_empty() {
                     continue;
@@ -3731,146 +3932,202 @@ impl LocalAsrManager {
                     st.emitted_any = true;
                     st.fallback_pcm.clear();
                     st.fallback_pcm.shrink_to_fit();
-                    handle_vad_segment(st.track, seg, pending_remote, all_segments)?;
+                    handle_vad_segment(st.track, seg, pending_remote, all_segments, emit)?;
+                }
+            }
+            if let Some(first) = track_states.first() {
+                let scanned_ms = (first.total_16k_samples.saturating_mul(1000)) / ASR_SAMPLE_RATE as u64;
+                if remote_client.is_some() {
+                    // 云端批待刷出时绝不把纯 WAV 扫描进度提前冲到 99%，仅推进到已确认无未转写语音的安全水位
+                    if pending_remote.is_empty() {
+                        let safe_cap = total_ms.saturating_mul(90) / 100;
+                        let capped_ms = if total_ms > 0 {
+                            scanned_ms.min(safe_cap)
+                        } else {
+                            scanned_ms
+                        };
+                        emit(capped_ms, Vec::new(), all_segments.len(), false);
+                    } else if let Some(min_pending_start) =
+                        pending_remote.iter().map(|(_, s)| s.start_ms).min()
+                    {
+                        emit(min_pending_start, Vec::new(), all_segments.len(), false);
+                    }
+                } else {
+                    emit(scanned_ms, Vec::new(), all_segments.len(), false);
                 }
             }
             Ok(())
         };
 
         // 按固定帧块流式解码 WAV，彻底消除整文件全量解码 OOM
-        match spec.sample_format {
-            hound::SampleFormat::Float => {
-                let mut iter = reader.samples::<f32>();
-                loop {
-                    let mut frames_read = 0usize;
-                    while frames_read < CHUNK_FRAMES {
-                        let mut eof = false;
-                        for ch_idx in 0..channels {
-                            match iter.next() {
-                                Some(Ok(v)) => raw_tracks[ch_idx].push(if v.is_finite() { v } else { 0.0 }),
-                                Some(Err(e)) => {
-                                    return Err(MoteError::Config(format!(
-                                        "读取浮点 WAV 采样失败: {}",
-                                        e
-                                    )));
-                                }
-                                None => {
-                                    eof = true;
-                                    break;
-                                }
-                            }
+        let run_result: Result<()> = (|| {
+            match spec.sample_format {
+                hound::SampleFormat::Float => {
+                    let mut iter = reader.samples::<f32>();
+                    loop {
+                        if is_cancelled() {
+                            return Err(MoteError::Config(TRANSCRIBE_CANCELLED_MARKER.into()));
                         }
-                        if eof {
-                            break;
-                        }
-                        frames_read += 1;
-                    }
-                    if frames_read == 0 {
-                        break;
-                    }
-                    process_chunk(
-                        &mut raw_tracks,
-                        &mut track_states,
-                        &mut resampled_buf,
-                        &mut pending_remote,
-                        &mut all_segments,
-                    )?;
-                }
-            }
-            hound::SampleFormat::Int => {
-                let max_val = ((1i64 << (spec.bits_per_sample - 1)) as f32).max(1.0);
-                let mut iter = reader.samples::<i32>();
-                loop {
-                    let mut frames_read = 0usize;
-                    while frames_read < CHUNK_FRAMES {
-                        let mut eof = false;
-                        for ch_idx in 0..channels {
-                            match iter.next() {
-                                Some(Ok(v)) => raw_tracks[ch_idx].push((v as f32) / max_val),
-                                Some(Err(e)) => {
-                                    return Err(MoteError::Config(format!(
-                                        "读取整型 WAV 采样失败: {}",
-                                        e
-                                    )));
-                                }
-                                None => {
-                                    eof = true;
-                                    break;
+                        let mut frames_read = 0usize;
+                        while frames_read < CHUNK_FRAMES {
+                            let mut eof = false;
+                            for ch_idx in 0..channels {
+                                match iter.next() {
+                                    Some(Ok(v)) => raw_tracks[ch_idx].push(if v.is_finite() { v } else { 0.0 }),
+                                    Some(Err(e)) => {
+                                        return Err(MoteError::Config(format!(
+                                            "读取浮点 WAV 采样失败: {}",
+                                            e
+                                        )));
+                                    }
+                                    None => {
+                                        // EOF 半帧回滚已读通道样本，确保双声道长度严格对齐
+                                        for prev_ch in 0..ch_idx {
+                                            raw_tracks[prev_ch].pop();
+                                        }
+                                        eof = true;
+                                        break;
+                                    }
                                 }
                             }
+                            if eof {
+                                break;
+                            }
+                            frames_read += 1;
                         }
-                        if eof {
+                        if frames_read == 0 {
                             break;
                         }
-                        frames_read += 1;
+                        process_chunk(
+                            &mut raw_tracks,
+                            &mut track_states,
+                            &mut resampled_buf,
+                            &mut pending_remote,
+                            &mut all_segments,
+                            &mut emit_progress,
+                        )?;
                     }
-                    if frames_read == 0 {
-                        break;
+                }
+                hound::SampleFormat::Int => {
+                    let max_val = ((1i64 << (spec.bits_per_sample - 1)) as f32).max(1.0);
+                    let mut iter = reader.samples::<i32>();
+                    loop {
+                        if is_cancelled() {
+                            return Err(MoteError::Config(TRANSCRIBE_CANCELLED_MARKER.into()));
+                        }
+                        let mut frames_read = 0usize;
+                        while frames_read < CHUNK_FRAMES {
+                            let mut eof = false;
+                            for ch_idx in 0..channels {
+                                match iter.next() {
+                                    Some(Ok(v)) => raw_tracks[ch_idx].push((v as f32) / max_val),
+                                    Some(Err(e)) => {
+                                        return Err(MoteError::Config(format!(
+                                            "读取整型 WAV 采样失败: {}",
+                                            e
+                                        )));
+                                    }
+                                    None => {
+                                        // EOF 半帧回滚已读通道样本，确保双声道长度严格对齐
+                                        for prev_ch in 0..ch_idx {
+                                            raw_tracks[prev_ch].pop();
+                                        }
+                                        eof = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if eof {
+                                break;
+                            }
+                            frames_read += 1;
+                        }
+                        if frames_read == 0 {
+                            break;
+                        }
+                        process_chunk(
+                            &mut raw_tracks,
+                            &mut track_states,
+                            &mut resampled_buf,
+                            &mut pending_remote,
+                            &mut all_segments,
+                            &mut emit_progress,
+                        )?;
                     }
-                    process_chunk(
-                        &mut raw_tracks,
-                        &mut track_states,
-                        &mut resampled_buf,
-                        &mut pending_remote,
-                        &mut all_segments,
-                    )?;
                 }
             }
-        }
 
-        // 冲刷重采样器尾部与 VAD 尾段；若极短/低音量音频未被 VAD 切出则走兜底转写
-        for st in &mut track_states {
-            resampled_buf.clear();
-            st.resampler.finish(&mut resampled_buf);
-            if !resampled_buf.is_empty() {
-                for &s in resampled_buf.iter() {
-                    st.sum_sq += (s as f64) * (s as f64);
+            // 冲刷重采样器尾部与 VAD 尾段；若极短/低音量音频未被 VAD 切出则走兜底转写
+            for st in &mut track_states {
+                if is_cancelled() {
+                    return Err(MoteError::Config(TRANSCRIBE_CANCELLED_MARKER.into()));
                 }
-                st.total_16k_samples += resampled_buf.len() as u64;
-                if !st.emitted_any && st.fallback_pcm.len() < FALLBACK_MAX_SAMPLES {
-                    let remain = FALLBACK_MAX_SAMPLES - st.fallback_pcm.len();
-                    let take = remain.min(resampled_buf.len());
-                    st.fallback_pcm.extend_from_slice(&resampled_buf[..take]);
+                resampled_buf.clear();
+                st.resampler.finish(&mut resampled_buf);
+                if !resampled_buf.is_empty() {
+                    for &s in resampled_buf.iter() {
+                        st.sum_sq += (s as f64) * (s as f64);
+                    }
+                    st.total_16k_samples += resampled_buf.len() as u64;
+                    if !st.emitted_any && st.fallback_pcm.len() < FALLBACK_MAX_SAMPLES {
+                        let remain = FALLBACK_MAX_SAMPLES - st.fallback_pcm.len();
+                        let take = remain.min(resampled_buf.len());
+                        st.fallback_pcm.extend_from_slice(&resampled_buf[..take]);
+                    }
+                    let vad_segs = st.vad.push_samples(&resampled_buf)?;
+                    for seg in vad_segs {
+                        st.emitted_any = true;
+                        st.fallback_pcm.clear();
+                        handle_vad_segment(
+                            st.track,
+                            seg,
+                            &mut pending_remote,
+                            &mut all_segments,
+                            &mut emit_progress,
+                        )?;
+                    }
                 }
-                let vad_segs = st.vad.push_samples(&resampled_buf)?;
-                for seg in vad_segs {
+
+                if let Some(tail) = st.vad.flush() {
                     st.emitted_any = true;
                     st.fallback_pcm.clear();
-                    handle_vad_segment(st.track, seg, &mut pending_remote, &mut all_segments)?;
-                }
-            }
-
-            if let Some(tail) = st.vad.flush() {
-                st.emitted_any = true;
-                st.fallback_pcm.clear();
-                handle_vad_segment(st.track, tail, &mut pending_remote, &mut all_segments)?;
-            }
-
-            if !st.emitted_any && !st.fallback_pcm.is_empty() && st.total_16k_samples > 0 {
-                let rms = (st.sum_sq / st.total_16k_samples as f64).sqrt() as f32;
-                if rms > 0.003 {
-                    let fallback = std::mem::take(&mut st.fallback_pcm);
-                    let end_ms = ((fallback.len() as u64) * 1000) / ASR_SAMPLE_RATE as u64;
                     handle_vad_segment(
                         st.track,
-                        VadSegment {
-                            start_ms: 0,
-                            end_ms,
-                            rms,
-                            samples: fallback,
-                        },
+                        tail,
                         &mut pending_remote,
                         &mut all_segments,
+                        &mut emit_progress,
                     )?;
                 }
+
+                if !st.emitted_any && !st.fallback_pcm.is_empty() && st.total_16k_samples > 0 {
+                    let rms = (st.sum_sq / st.total_16k_samples as f64).sqrt() as f32;
+                    if rms > 0.003 {
+                        let fallback = std::mem::take(&mut st.fallback_pcm);
+                        let end_ms = ((fallback.len() as u64) * 1000) / ASR_SAMPLE_RATE as u64;
+                        handle_vad_segment(
+                            st.track,
+                            VadSegment {
+                                start_ms: 0,
+                                end_ms,
+                                rms,
+                                samples: fallback,
+                            },
+                            &mut pending_remote,
+                            &mut all_segments,
+                            &mut emit_progress,
+                        )?;
+                    }
+                }
             }
-        }
 
-        if let Some(ref client) = remote_client {
-            flush_remote_batch(client, &mut pending_remote, &mut all_segments)?;
-        }
+            if let Some(ref client) = remote_client {
+                flush_remote_batch(client, &mut pending_remote, &mut all_segments, &mut emit_progress)?;
+            }
+            Ok(())
+        })();
 
-        // 先显式释放各声道独立的 SileroVadStream（ONNX Session）与流式音频缓冲，
+        // 无论正常完成、报错还是被取消，先显式释放各声道 SileroVadStream（ONNX Session）与流式音频缓冲，
         // 再归还空闲堆内存页给操作系统内核。
         drop(track_states);
         drop(raw_tracks);
@@ -3880,12 +4137,24 @@ impl LocalAsrManager {
         drop(remote_client);
         crate::storage::release_unused_heap_memory();
 
-        if channels == 2 {
-            Ok(dedup_dual_track_segments(all_segments))
+        run_result?;
+
+        let final_segments = if channels == 2 {
+            dedup_dual_track_segments(all_segments)
         } else {
             all_segments.sort_by_key(|s| (s.start_ms, s.end_ms));
-            Ok(all_segments)
-        }
+            all_segments
+        };
+
+        on_progress(TranscribeProgressUpdate {
+            processed_ms: total_ms,
+            total_ms,
+            percent: 100,
+            new_segments: Vec::new(),
+            total_segments: final_segments.len(),
+        });
+
+        Ok(final_segments)
     }
 
     /// 读取 WAV 文件并按当前配置档位转写（向后兼容旧接口）
@@ -3899,12 +4168,12 @@ impl LocalAsrManager {
     }
 }
 
-/// 有状态流式线性重采样器（用于按固定块流式解码 WAV，保持跨块相位连续，零全文件内存拷贝）
+/// 有状态流式线性重采样器（使用整数 `out_index` 定位，彻底消除长录音浮点累加漂移并防越界）
 struct StreamingLinearResampler {
     src_rate: usize,
     dst_rate: usize,
     ratio: f64,
-    next_src_pos: f64,
+    out_index: u64,
     total_src_seen: u64,
     prev_sample: Option<f32>,
 }
@@ -3920,7 +4189,7 @@ impl StreamingLinearResampler {
             src_rate,
             dst_rate,
             ratio,
-            next_src_pos: 0.0,
+            out_index: 0,
             total_src_seen: 0,
             prev_sample: None,
         }
@@ -3933,24 +4202,32 @@ impl StreamingLinearResampler {
         if self.src_rate == self.dst_rate {
             out.extend_from_slice(samples);
             self.total_src_seen += samples.len() as u64;
+            self.out_index += samples.len() as u64;
             self.prev_sample = samples.last().copied();
             return;
         }
 
         let chunk_start = self.total_src_seen;
         let chunk_end = chunk_start + samples.len() as u64;
+        let last_idx = samples.len() - 1;
         // 仅在 pos + 1 < chunk_end 时插值；边界采样留给下一块或 finish() 处理，确保跨块连续无断点
-        while self.next_src_pos + 1.0 < chunk_end as f64 {
-            let idx = self.next_src_pos.floor() as u64;
-            let frac = (self.next_src_pos - idx as f64) as f32;
+        loop {
+            let pos = (self.out_index as f64) * self.ratio;
+            if pos + 1.0 >= chunk_end as f64 {
+                break;
+            }
+            let idx = pos.floor().max(0.0) as u64;
+            let frac = (pos - idx as f64).clamp(0.0, 1.0) as f32;
             let s0 = if idx < chunk_start {
                 self.prev_sample.unwrap_or(samples[0])
             } else {
-                samples[(idx - chunk_start) as usize]
+                let rel0 = (idx - chunk_start) as usize;
+                samples[rel0.min(last_idx)]
             };
-            let s1 = samples[(idx + 1 - chunk_start) as usize];
+            let rel1 = idx.saturating_add(1).saturating_sub(chunk_start) as usize;
+            let s1 = samples[rel1.min(last_idx)];
             out.push(s0 * (1.0 - frac) + s1 * frac);
-            self.next_src_pos += self.ratio;
+            self.out_index += 1;
         }
 
         self.prev_sample = samples.last().copied();
@@ -3967,11 +4244,11 @@ impl StreamingLinearResampler {
         }
         let target_len = ((self.total_src_seen as f64) / self.ratio).round().max(1.0) as u64;
         let last_val = self.prev_sample.unwrap_or(0.0);
-        while ((self.next_src_pos / self.ratio).round() as u64) < target_len
-            && self.next_src_pos < self.total_src_seen as f64
+        while self.out_index < target_len
+            && ((self.out_index as f64) * self.ratio) < self.total_src_seen as f64
         {
             out.push(last_val);
-            self.next_src_pos += self.ratio;
+            self.out_index += 1;
         }
     }
 }
@@ -4010,6 +4287,16 @@ pub fn dedup_dual_track_segments(mut segments: Vec<TranscriptSegment>) -> Vec<Tr
     const WINDOW_MS: u64 = 1500;
     const SIM_THRESHOLD: f64 = 0.75;
 
+    // 入口一次性预计算归一化字符序列与字符集合，彻底消除窗口对比内层循环重复分词与建表
+    let precomputed: Vec<(Vec<char>, HashSet<char>)> = segments
+        .iter()
+        .map(|s| {
+            let chars = normalize_echo_chars(&s.text);
+            let set: HashSet<char> = chars.iter().copied().collect();
+            (chars, set)
+        })
+        .collect();
+
     for i in 0..n {
         if dropped[i] {
             continue;
@@ -4034,11 +4321,13 @@ pub fn dedup_dual_track_segments(mut segments: Vec<TranscriptSegment>) -> Vec<Tr
                 continue;
             }
 
-            let sim = text_similarity_for_echo(&segments[i].text, &segments[j].text);
+            let (ref ca, ref sa) = precomputed[i];
+            let (ref cb, ref sb) = precomputed[j];
+            let sim = text_similarity_from_precomputed(ca, sa, cb, sb);
             if sim >= SIM_THRESHOLD {
                 // 优先保留更完整或来自系统纯净原声 [对方] 的那一条
-                let len_i = normalize_echo_chars(&segments[i].text).len();
-                let len_j = normalize_echo_chars(&segments[j].text).len();
+                let len_i = ca.len();
+                let len_j = cb.len();
                 let keep_j = if len_j > len_i + 2 {
                     true
                 } else if len_i > len_j + 2 {
@@ -4075,9 +4364,12 @@ fn is_cjk_char(c: char) -> bool {
     matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF)
 }
 
-fn text_similarity_for_echo(a: &str, b: &str) -> f64 {
-    let ca = normalize_echo_chars(a);
-    let cb = normalize_echo_chars(b);
+fn text_similarity_from_precomputed(
+    ca: &[char],
+    sa: &HashSet<char>,
+    cb: &[char],
+    sb: &HashSet<char>,
+) -> f64 {
     if ca.is_empty() || cb.is_empty() {
         return 0.0;
     }
@@ -4086,14 +4378,12 @@ fn text_similarity_for_echo(a: &str, b: &str) -> f64 {
     }
 
     // 1. 字符集合 Jaccard 相似度
-    let sa: HashSet<char> = ca.iter().copied().collect();
-    let sb: HashSet<char> = cb.iter().copied().collect();
-    let inter = sa.intersection(&sb).count() as f64;
-    let union = sa.union(&sb).count().max(1) as f64;
+    let inter = sa.intersection(sb).count() as f64;
+    let union = sa.union(sb).count().max(1) as f64;
     let jaccard = inter / union;
 
     // 2. 归一化编辑距离相似度（防止短句字符集巧合，兼顾词序）
-    let dist = levenshtein(&ca, &cb) as f64;
+    let dist = levenshtein(ca, cb) as f64;
     let max_len = ca.len().max(cb.len()) as f64;
     let edit_sim = (1.0 - dist / max_len).max(0.0);
 
@@ -4748,6 +5038,28 @@ mod tests {
         for (a, b) in streamed.iter().zip(batch.iter()) {
             assert!((a - b).abs() < 1e-4, "mismatch {} vs {}", a, b);
         }
+
+        // 44.1kHz -> 16kHz（非整数倍比值）多块流式重采样，验证基于 out_index 无浮点累积漂移
+        let src_441: Vec<f32> = (0..441_000)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * (i as f32 / 44_100.0)).sin())
+            .collect();
+        let batch_441 = resample_linear(&src_441, 44_100, 16_000);
+        let mut resampler_441 = StreamingLinearResampler::new(44_100, 16_000);
+        let mut streamed_441 = Vec::new();
+        for chunk in src_441.chunks(1373) {
+            resampler_441.push_chunk(chunk, &mut streamed_441);
+        }
+        resampler_441.finish(&mut streamed_441);
+        assert_eq!(streamed_441.len(), batch_441.len());
+        for (idx, (a, b)) in streamed_441.iter().zip(batch_441.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "44.1kHz drift at {}: {} vs {}",
+                idx,
+                a,
+                b
+            );
+        }
     }
 
     #[test]
@@ -4769,5 +5081,325 @@ mod tests {
             "VAD push_samples took too long: {:?}",
             elapsed
         );
+    }
+
+    #[test]
+    fn transcribe_wav_file_with_progress_respects_cancel_flag() {
+        let dir = env::temp_dir().join(format!(
+            "mote_asr_cancel_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let wav_path = dir.join("dummy.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: ASR_SAMPLE_RATE as u32,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&wav_path, spec).unwrap();
+        for _ in 0..ASR_SAMPLE_RATE {
+            writer.write_sample(0i16).unwrap();
+        }
+        writer.finalize().unwrap();
+
+        let mgr = LocalAsrManager::new(
+            dir.join("models"),
+            None,
+            AsrPreset::SenseVoiceSmallInt8,
+        );
+        let cfg = GlobalConfig::default();
+        let cancel = AtomicBool::new(true);
+        let mut callback_count = 0usize;
+        let res = mgr.transcribe_wav_file_with_progress(
+            &wav_path,
+            "auto",
+            AsrPreset::SenseVoiceSmallInt8,
+            &cfg,
+            Some(&cancel),
+            |_| {
+                callback_count += 1;
+            },
+        );
+        let err_msg = res.unwrap_err().to_string();
+        assert!(
+            err_msg.contains(TRANSCRIBE_CANCELLED_MARKER),
+            "expected cancel marker, got: {}",
+            err_msg
+        );
+        assert_eq!(callback_count, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_asr_client_cancels_quickly_during_retry_backoff() {
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let resp = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy";
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let client = RemoteAsrClient::new(
+            format!("http://{}", addr),
+            None,
+            "whisper-1".into(),
+            None,
+        )
+        .unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel);
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(180));
+            cancel_trigger.store(true, Ordering::Release);
+        });
+
+        let pcm = generate_smoke_test_pcm_16k();
+        let start = Instant::now();
+        let err = client
+            .transcribe_pcm_16k_cancellable(&pcm, "zh", Some(&cancel))
+            .expect_err("must cancel during retry backoff");
+        let elapsed = start.elapsed();
+
+        trigger.join().unwrap();
+        server.join().unwrap();
+
+        assert!(
+            err.to_string().contains(TRANSCRIBE_CANCELLED_MARKER),
+            "expected cancel marker, got: {}",
+            err
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "cancel during 5s Retry-After took too long: {:?}",
+            elapsed
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "must not fire second attempt after cancel");
+    }
+
+    #[test]
+    fn remote_asr_progress_is_monotonic_and_batch_short_circuits_on_failure() {
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        // 构造含 8 段短语音的 16kHz 单声道 WAV（每段 0.5s 语音 + 1.0s 静音，共 12.5s）
+        let dir = env::temp_dir().join(format!(
+            "mote_asr_remote_batch_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let wav_path = dir.join("multi_seg.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: ASR_SAMPLE_RATE as u32,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let voice = generate_smoke_test_pcm_16k();
+        let half_sec = &voice[..ASR_SAMPLE_RATE / 2];
+        let mut writer = hound::WavWriter::create(&wav_path, spec).unwrap();
+        for _ in 0..8 {
+            for _ in 0..(ASR_SAMPLE_RATE / 2) {
+                writer.write_sample(0i16).unwrap();
+            }
+            for &s in half_sec {
+                writer
+                    .write_sample((s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
+                    .unwrap();
+            }
+            for _ in 0..(ASR_SAMPLE_RATE / 2) {
+                writer.write_sample(0i16).unwrap();
+            }
+        }
+        writer.finalize().unwrap();
+
+        // 辅助函数：将 accepted socket 设为阻塞并读完整 HTTP 请求（含 Content-Length），避免 macOS 继承 nonblocking 导致半包/RST
+        fn read_full_http_request(stream: &mut std::net::TcpStream) {
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut req = Vec::with_capacity(4096);
+            let mut buf = [0u8; 4096];
+            let mut expected_total: Option<usize> = None;
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        req.extend_from_slice(&buf[..n]);
+                        if expected_total.is_none() {
+                            if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let header_end = pos + 4;
+                                let header_str = String::from_utf8_lossy(&req[..header_end]);
+                                let content_len = header_str
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (k, v) = line.split_once(':')?;
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            v.trim().parse::<usize>().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(header_end + content_len);
+                            }
+                        }
+                        if let Some(total) = expected_total {
+                            if req.len() >= total {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+
+        // 1. 正常场景：验证进度严格单调不减，且在批刷出前未提前冲到 99%
+        let listener_ok = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_ok = listener_ok.local_addr().unwrap();
+        let stop_ok = Arc::new(AtomicBool::new(false));
+        let stop_ok_srv = Arc::clone(&stop_ok);
+        listener_ok.set_nonblocking(true).unwrap();
+
+        let srv_ok = thread::spawn(move || {
+            let mut idx = 0usize;
+            while !stop_ok_srv.load(Ordering::Acquire) {
+                match listener_ok.accept() {
+                    Ok((mut stream, _)) => {
+                        idx += 1;
+                        read_full_http_request(&mut stream);
+                        let body = format!(r#"{{"text":"第{}段内容"}}"#, idx);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mgr = LocalAsrManager::new(dir.join("models"), None, AsrPreset::RemoteApi);
+        let mut cfg = GlobalConfig::default();
+        cfg.asr_api_base_url = Some(format!("http://{}", addr_ok));
+        cfg.asr_api_model = Some("whisper-1".into());
+
+        let mut updates: Vec<TranscribeProgressUpdate> = Vec::new();
+        let segs = mgr
+            .transcribe_wav_file_with_progress(
+                &wav_path,
+                "zh",
+                AsrPreset::RemoteApi,
+                &cfg,
+                None,
+                |u| updates.push(u),
+            )
+            .unwrap();
+        stop_ok.store(true, Ordering::Release);
+        srv_ok.join().unwrap();
+
+        assert!(!segs.is_empty());
+        assert!(!updates.is_empty());
+        for w in updates.windows(2) {
+            assert!(
+                w[1].processed_ms >= w[0].processed_ms,
+                "processed_ms regressed: {} -> {}",
+                w[0].processed_ms,
+                w[1].processed_ms
+            );
+            assert!(
+                w[1].percent >= w[0].percent,
+                "percent regressed: {} -> {}",
+                w[0].percent,
+                w[1].percent
+            );
+        }
+        // 在任何一条 new_segments 出现之前，百分比绝不应提前冲到 99%
+        if let Some(first_seg_pos) = updates.iter().position(|u| !u.new_segments.is_empty()) {
+            for pre in &updates[..first_seg_pos] {
+                assert!(
+                    pre.percent < 99,
+                    "remote progress jumped to {}% before first remote batch completed",
+                    pre.percent
+                );
+            }
+        }
+        assert_eq!(updates.last().unwrap().percent, 100);
+
+        // 2. 失败短路场景：首个请求返回 HTTP 400（不可重试），验证批内短路不会跑完所有 8 段
+        let listener_err = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_err = listener_err.local_addr().unwrap();
+        let err_hits = Arc::new(AtomicUsize::new(0));
+        let err_hits_srv = Arc::clone(&err_hits);
+        let stop_err = Arc::new(AtomicBool::new(false));
+        let stop_err_srv = Arc::clone(&stop_err);
+        listener_err.set_nonblocking(true).unwrap();
+
+        let srv_err = thread::spawn(move || {
+            while !stop_err_srv.load(Ordering::Acquire) {
+                match listener_err.accept() {
+                    Ok((mut stream, _)) => {
+                        let n = err_hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        read_full_http_request(&mut stream);
+                        // 第 1 个请求立刻返回 400，后续如果还有并发在途请求稍作延迟
+                        if n > 1 {
+                            thread::sleep(Duration::from_millis(80));
+                        }
+                        let body = "invalid audio";
+                        let resp = format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        cfg.asr_api_base_url = Some(format!("http://{}", addr_err));
+        let fail_res = mgr.transcribe_wav_file_with_progress(
+            &wav_path,
+            "zh",
+            AsrPreset::RemoteApi,
+            &cfg,
+            None,
+            |_| {},
+        );
+        stop_err.store(true, Ordering::Release);
+        srv_err.join().unwrap();
+
+        let err_msg = fail_res.expect_err("HTTP 400 must fail batch").to_string();
+        assert!(err_msg.contains("HTTP 400"), "unexpected error: {}", err_msg);
+        // 并发数最多 4，短路生效后总请求数必然严格小于全部 8 段（<= 4）
+        assert!(
+            err_hits.load(Ordering::SeqCst) <= 4,
+            "batch did not short-circuit, hit count={}",
+            err_hits.load(Ordering::SeqCst)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

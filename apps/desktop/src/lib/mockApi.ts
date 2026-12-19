@@ -25,8 +25,16 @@ import type {
   ClassificationRules,
   EcosystemStatus,
   EmbeddingPreset,
+  ExportDocxResult,
+  DistilledTemplateDraft,
+  DocxTemplateLayout,
+  ExtractedSampleDocument,
+  NoteRevisionDetail,
+  NoteRevisionSummary,
+  RevisionSource,
   GlobalConfig,
   InstallSkillResult,
+  LearnedPreference,
   LlmConnectionTestResult,
   MarkStreamSourceResult,
   MeetingTemplate,
@@ -41,9 +49,11 @@ import type {
   RelatedNotesResult,
   SaveAttachmentResult,
   SaveTemplateInput,
+  SaveWritingStyleInput,
   SearchHit,
   SearchNotesParams,
   StopRecordingResult,
+  ImportRecordingResult,
   StreamCard,
   StreamMergeProposal,
   StreamPage,
@@ -56,6 +66,8 @@ import type {
   TranscriptSegment,
   UndoAuditResult,
   UpdateStateDto,
+  WritingStyle,
+  WritingStyleItem,
 } from "@/types/mote";
 import { normalizeTopicList } from "@/types/mote";
 import type {
@@ -91,6 +103,18 @@ let mockLastAuditUndo: {
 
 const mockAudioBlobUrls: Record<string, string> = {};
 const mockTranscriptStore: Record<string, TranscriptSegment[]> = {};
+const mockNoteIdToRevisionId = new Map<string, number>();
+const mockRevisionIdToNoteId = new Map<number, string>();
+let mockNextRevisionId = 1;
+
+function ensureMockRevisionId(noteId: string): number {
+  const existing = mockNoteIdToRevisionId.get(noteId);
+  if (existing !== undefined) return existing;
+  const revId = mockNextRevisionId++;
+  mockNoteIdToRevisionId.set(noteId, revId);
+  mockRevisionIdToNoteId.set(revId, noteId);
+  return revId;
+}
 const mockAsrDownloadedPresets: Record<string, boolean> = {
   "sense-voice-small-int8": false,
   "fun-asr-nano-2512-int8": false,
@@ -491,105 +515,168 @@ const MOCK_BUILTIN_TEMPLATES: MeetingTemplate[] = [
   {
     id: "meeting-standard",
     name: "标准会议纪要",
-    description: "提炼会议概览、核心结论、行动项与负责人及待决风险，适合绝大多数同步会议。",
-    category: "通用会议",
+    description: "适用于项目同步、例会与跨团队沟通，涵盖会议时间、参与人、核心结论、行动项与待决风险。",
+    category: "会议",
     builtin: true,
     system_prompt:
-      "你是严谨高效的中文会议纪要整理助手。以用户手写要点为最高权重锚点，结合上下文修正语音识别错字，标注 [mm:ss] 时间戳，区分 [我] 与 [对方] 责任归属。",
+      "你是严谨高效的中文会议纪要整理助手。以用户手写要点为最高权重锚点，结合上下文修正语音识别错字，开篇列出会议主题、会议时间（仅日期）与参与人，区分 [我] 与 [对方] 责任归属，不要附带录音秒数时间戳。",
     output_structure: `## 会议概览
-- 主题与背景：
+- **会议主题**：用一句话概括本次会议的核心议题
+- **会议时间**：YYYY-MM-DD（仅填写会议日期）
+- **参与人**：列出参会人姓名或角色（未提及则填「待补充」）
+- **核心焦点**：提炼 2~4 个最关键的讨论方向
 
 ## 核心结论
-- 结论 1 [00:00]
+- 列出已达成共识的决策与关键结论
 
 ## 行动项与负责人
-- [ ] 待办事项（负责人 · 截止时间）[00:00]
+- [ ] **[我 / 负责人]** 具体待办事项（截止时间/交付物）
+- [ ] **[对方 / 负责人]** 具体待办事项（截止时间/交付物）
 
 ## 待决风险与后续跟进
-- `,
-    updated_at: "2026-12-16T00:00:00Z",
+- 列出尚未拍板的问题、阻塞点或潜在风险`,
+    updated_at: "2026-12-19T00:00:00+08:00",
   },
   {
     id: "tech-review",
     name: "需求与技术评审",
-    description: "聚焦方案共识、争议点与最终决策、接口契约及里程碑排期。",
-    category: "研发评审",
+    description: "适用于 PRD 评审、架构设计与技术方案讨论，涵盖评审时间、参与人、方案共识、争议决策与接口排期。",
+    category: "研发",
     builtin: true,
     system_prompt:
-      "你是资深架构师与技术 PM。准确保留专有名词与技术参数，清晰记录争议方案权衡、最终决策结论与接口排期，并附带 [mm:ss] 溯源。",
-    output_structure: `## 背景与目标
-- 
+      "你是资深架构师与技术 PM。开篇写明评审主题、会议时间与参与人，准确保留专有名词与技术参数，清晰记录争议方案权衡、最终决策结论与接口排期，不要附带录音秒数时间戳。",
+    output_structure: `## 会议信息
+- **评审主题**：用一句话概括本次评审的核心主题
+- **会议时间**：YYYY-MM-DD（仅填写会议日期）
+- **参与人**：列出参会人姓名或角色（未提及则填「待补充」）
+
+## 背景与目标
+- 本次评审解决的核心业务/技术问题与验收指标
 
 ## 方案共识
-- 
+- 确定的架构选型、数据模型、核心流程或边界约束
 
 ## 争议与决策
-- 争议点 → 最终决策 [00:00]
+- **议题**：描述分歧点 → **各方观点（[我]/[对方]）** → **最终拍板与理由**
 
-## 接口与排期
-- [ ] `,
-    updated_at: "2026-12-16T00:00:00Z",
+## 接口、依赖与排期
+- **接口/契约变更**：列出涉及的服务、接口或数据结构变更
+- [ ] **排期与里程碑**：负责人、节点时间与提测/上线计划`,
+    updated_at: "2026-12-19T00:00:00+08:00",
   },
   {
     id: "one-on-one",
-    name: "1-on-1 沟通",
-    description: "沉淀进展同步、卡点与所需支持、双向反馈及下周期目标。",
-    category: "团队管理",
+    name: "1-on-1 沟通记录",
+    description: "适用于主管与成员、导师或核心伙伴的一对一沟通，沉淀沟通信息、进展、卡点支持、反馈与下周期行动。",
+    category: "沟通",
     builtin: true,
     system_prompt:
-      "你是温和客观的团队沟通记录助手。清晰区分双方观点，突出卡点、可执行的协助动作和下周期关键目标。",
-    output_structure: `## 进展同步
-- 
+      "你是温和客观的团队沟通记录助手。开篇写明沟通主题、时间与参与人，清晰区分双方观点，突出卡点、可执行的协助动作和下周期关键目标，不要附带录音秒数时间戳。",
+    output_structure: `## 沟通信息
+- **沟通主题**：概括本次 1-on-1 的核心议题
+- **会议时间**：YYYY-MM-DD（仅填写日期）
+- **参与人**：列出沟通双方姓名或角色（未提及则填「待补充」）
+
+## 进展同步
+- 近期关键成果、已完成事项与状态更新
 
 ## 卡点与需要支持
-- 
+- 当前遇到的阻塞、协作难题或需要协调的资源
 
 ## 反馈与建议
-- 
+- **[我] 的反馈/建议**：...
+- **[对方] 的反馈/诉求**：...
 
 ## 下周期行动
-- [ ] `,
-    updated_at: "2026-12-16T00:00:00Z",
+- [ ] **[我]** 承诺推进或支持的事项
+- [ ] **[对方]** 下阶段聚焦目标与交付项`,
+    updated_at: "2026-12-19T00:00:00+08:00",
   },
   {
     id: "interview-research",
     name: "客户与用户访谈",
-    description: "提炼受访者背景画像、核心痛点、关键原话摘录与产品启示。",
-    category: "用户研究",
+    description: "适用于客户拜访、用户调研与需求深访，提炼访谈信息、受访背景、核心痛点、关键原话摘录与产品启示。",
+    category: "访谈",
     builtin: true,
     system_prompt:
-      "你是资深用户研究员。忠实保留受访者高价值原话并标注 [mm:ss] 时间戳，归纳核心痛点与可落地的产品启示。",
-    output_structure: `## 受访背景画像
-- 
+      "你是资深用户研究员。开篇写明访谈主题、时间与参与人，忠实保留受访者高价值原话，归纳核心痛点与可落地的产品启示，不要附带录音秒数时间戳。",
+    output_structure: `## 访谈信息
+- **访谈主题**：用一句话概括本次访谈目的
+- **会议时间**：YYYY-MM-DD（仅填写日期）
+- **参与人**：列出受访人及我方参会人（未提及则填「待补充」）
+
+## 受访背景
+- 受访者角色、使用场景、当前工具链与业务规模
 
 ## 核心痛点
-- 
+- 按痛点频次与严重度提炼，写明触发场景与当前绕行做法
 
 ## 关键原话摘录
-> “原话内容” [00:00]
+> 「高信息密度的受访者原话摘录」
 
 ## 产品启示与后续验证
-- [ ] `,
-    updated_at: "2026-12-16T00:00:00Z",
+- 提炼可执行的产品改进方向、需求优先级及待验证假设
+- [ ] 后续跟进动作（如回访、方案验证、需求入池）`,
+    updated_at: "2026-12-19T00:00:00+08:00",
   },
   {
     id: "voice-to-article",
-    name: "口述成文 / 思路整理",
-    description: "去除口水词与重复停顿，将零散口述顺滑重组为结构清晰的流畅正文。",
-    category: "灵感写作",
+    name: "口述成文与思路整理",
+    description: "适用于个人语音速记、播客草稿与灵感口述，去除口水词与口语重复，重组为结构清晰的流畅正文。",
+    category: "写作",
     builtin: true,
     system_prompt:
-      "你是文字洗练的中文编辑。去除口语赘词与重复，忠实保留作者原始思路与观点，重组为逻辑清晰、节奏舒适的 Markdown 正文。",
-    output_structure: `## 核心观点
+      "你是文字洗练的中文编辑。去除口语赘词与重复，忠实保留作者原始思路与观点，重组为逻辑清晰、节奏舒适的 Markdown 正文，不要附带录音秒数时间戳。",
+    output_structure: `## 核心主旨
+用 1~2 句精炼文字概括这段口述的核心观点。
 
-## 展开论述
+## 整理正文
+按逻辑脉络划分 2~4 个自然小节（使用 \`### 小标题\`），输出可直接阅读或发布的流畅中文段落。
 
-## 小结与延伸`,
-    updated_at: "2026-12-16T00:00:00Z",
+## 关键要点速览
+- 提炼 3~5 条核心论点或可复用金句`,
+    updated_at: "2026-12-19T00:00:00+08:00",
   },
 ];
 
 let mockTemplates: MeetingTemplate[] = MOCK_BUILTIN_TEMPLATES.map((t) => ({ ...t }));
+let mockLearnedPreferences: LearnedPreference[] = [];
+
+const MOCK_BUILTIN_WRITING_STYLES: WritingStyleItem[] = [
+  {
+    id: "balanced",
+    name: "平衡清晰",
+    description: "自然书面语，条理清楚，适合大多数常规文档",
+    prompt: "采用自然、干净、条理清晰的书面中文，客观简洁，既不生硬官僚也不过度口语化。",
+    builtin: true,
+    updated_at: "2026-12-19T00:00:00+08:00",
+  },
+  {
+    id: "formal",
+    name: "正式商务",
+    description: "措辞严谨克制，适合直接发给客户或正式汇报",
+    prompt: "采用严谨、克制、得体的正式商务书面语，主谓结构完整，适合对外发送给客户或正式汇报。",
+    builtin: true,
+    updated_at: "2026-12-19T00:00:00+08:00",
+  },
+  {
+    id: "conversational",
+    name: "自然口语",
+    description: "保留交流节奏与亲和力，少公文腔",
+    prompt: "采用轻松、真诚、贴近真人沟通的自然表达，保留交流温度，去除无意义的口水词。",
+    builtin: true,
+    updated_at: "2026-12-19T00:00:00+08:00",
+  },
+  {
+    id: "professional",
+    name: "专业严谨",
+    description: "强保留专有名词、技术参数与严谨因果",
+    prompt: "采用高度专业、精确的行业/技术书面语，严格保留专有名词、数据指标与逻辑因果。",
+    builtin: true,
+    updated_at: "2026-12-19T00:00:00+08:00",
+  },
+];
+let mockWritingStyles: WritingStyleItem[] = MOCK_BUILTIN_WRITING_STYLES.map((s) => ({ ...s }));
 
 function formatMockTimestamp(ms: number): string {
   const totalSecs = Math.max(0, Math.floor(ms / 1000));
@@ -759,6 +846,7 @@ export const mockApi = {
     body: string;
     title?: string | null;
     expectedVersion?: number | null;
+    revisionSource?: RevisionSource | null;
   }): Promise<Note> {
     const idx = mockNotes.findIndex((n) => n.meta.id === input.id);
     if (idx < 0) throw new Error(`未找到笔记: ${input.id}`);
@@ -2038,6 +2126,89 @@ export const mockApi = {
     // 浏览器预览模式无本地 Finder
   },
 
+  async exportNoteToDocx(params: {
+    noteId?: string | null;
+    title?: string | null;
+    body?: string | null;
+    revealInFinder?: boolean;
+    exportScope?: "generated" | "notes" | "all";
+    templateId?: string | null;
+  }): Promise<ExportDocxResult> {
+    const title = (params.title ?? "").trim() || "Mote-笔记";
+    const fileName = `${title.replace(/[\\/:*?"<>|]/g, "-")}.docx`;
+    return {
+      saved: true,
+      path: `~/Desktop/${fileName}`,
+      file_name: fileName,
+    };
+  },
+
+  async listNoteRevisions(params: {
+    noteId: string;
+    limit?: number;
+  }): Promise<NoteRevisionSummary[]> {
+    const note =
+      mockNotes.find((n) => n.meta.id === params.noteId) ??
+      mockTrash.find((n) => n.meta.id === params.noteId);
+    if (!note) return [];
+    const revId = ensureMockRevisionId(note.meta.id);
+    return [
+      {
+        id: revId,
+        note_id: note.meta.id,
+        note_title: note.meta.title,
+        primary_topic: note.meta.topics[0] ?? "",
+        source: "create",
+        detail: "",
+        created_at: note.meta.created_at,
+        updated_at: note.meta.updated_at,
+        before_title: "",
+        after_title: note.meta.title,
+        added_chars: note.body.length,
+        removed_chars: 0,
+      },
+    ];
+  },
+
+  async getNoteRevisionDetail(revisionId: number): Promise<NoteRevisionDetail | null> {
+    const mappedNoteId = mockRevisionIdToNoteId.get(revisionId);
+    const note = mappedNoteId
+      ? (mockNotes.find((n) => n.meta.id === mappedNoteId) ??
+        mockTrash.find((n) => n.meta.id === mappedNoteId))
+      : mockNotes[revisionId - 1];
+    if (!note) return null;
+    return {
+      summary: {
+        id: revisionId,
+        note_id: note.meta.id,
+        note_title: note.meta.title,
+        primary_topic: note.meta.topics[0] ?? "",
+        source: "create",
+        detail: "",
+        created_at: note.meta.created_at,
+        updated_at: note.meta.updated_at,
+        before_title: "",
+        after_title: note.meta.title,
+        added_chars: note.body.length,
+        removed_chars: 0,
+      },
+      before_body: "",
+      after_body: note.body,
+    };
+  },
+
+  async restoreNoteRevision(params: {
+    noteId: string;
+    revisionId: number;
+    restoreTarget?: "before" | "after";
+  }): Promise<Note> {
+    const note = mockNotes.find((n) => n.meta.id === params.noteId);
+    if (!note) throw new Error(`未找到笔记: ${params.noteId}`);
+    return { ...note, meta: { ...note.meta } };
+  },
+
+  async closeNoteHistorySession(_noteId: string): Promise<void> {},
+
   async testLlmConnection(params: {
     baseUrl: string;
     apiKey?: string | null;
@@ -2225,6 +2396,13 @@ export const mockApi = {
     };
   },
 
+  async cancelRetranscribeNoteRecording(_params: {
+    noteId: string;
+    recordingId: string;
+  }): Promise<boolean> {
+    return true;
+  },
+
   async startCardRecording(params: {
     noteId: string;
     captureMic: boolean;
@@ -2393,6 +2571,50 @@ export const mockApi = {
     return updated;
   },
 
+  async pickAudioFile(): Promise<string | null> {
+    return "/tmp/mock-meeting-recording.m4a";
+  },
+
+  async importNoteRecording(params: {
+    noteId: string;
+    sourcePath: string;
+  }): Promise<ImportRecordingResult> {
+    const noteIdx = mockNotes.findIndex((n) => n.meta.id === params.noteId);
+    if (noteIdx < 0) throw new Error(`未找到笔记: ${params.noteId}`);
+    const current = mockNotes[noteIdx];
+    const nowIso = new Date().toISOString();
+    const recId = `rec-${Date.now().toString(36)}`;
+    const sourceFileName = params.sourcePath.split("/").pop() || "recording.m4a";
+    const recording: RecordingMeta = {
+      id: recId,
+      created_at: nowIso,
+      duration_secs: 45,
+      audio_rel_path: `.mote/recordings/${params.noteId}/${recId}.m4a`,
+      transcript_rel_path: `.mote/recordings/${params.noteId}/${recId}.transcript.md`,
+      dual_track: false,
+    };
+    const nextRecordings = [...(current.meta.recordings ?? []), recording];
+    const updated: Note = {
+      ...current,
+      meta: {
+        ...current.meta,
+        recordings: nextRecordings,
+        has_audio: true,
+        note_kind: "meeting",
+        updated_at: nowIso,
+        version: current.meta.version + 1,
+      },
+    };
+    mockNotes[noteIdx] = updated;
+    mockTranscriptStore[`${params.noteId}:${recId}`] = [];
+    return {
+      note: updated,
+      recording,
+      audio_abs_path: `${mockConfig.vault_path}/${recording.audio_rel_path}`,
+      source_file_name: sourceFileName,
+    };
+  },
+
   async listMeetingTemplates(): Promise<MeetingTemplate[]> {
     return mockTemplates.map((t) => ({ ...t }));
   },
@@ -2409,6 +2631,16 @@ export const mockApi = {
       description: input.description.trim(),
       category: input.category.trim() || "自定义",
       builtin: existingIdx >= 0 ? mockTemplates[existingIdx].builtin : false,
+      default_style: input.default_style?.trim() || null,
+      header_text: input.header_text?.trim() || null,
+      footer_text: input.footer_text?.trim() || null,
+      has_docx_template: Boolean(
+        input.docx_layout?.has_tables ||
+          (existingIdx >= 0 && mockTemplates[existingIdx].has_docx_template),
+      ),
+      docx_layout:
+        input.docx_layout ??
+        (existingIdx >= 0 ? mockTemplates[existingIdx].docx_layout ?? null : null),
       system_prompt: input.system_prompt,
       output_structure: input.output_structure,
       updated_at: nowIso,
@@ -2436,22 +2668,76 @@ export const mockApi = {
     return reset;
   },
 
+  async extractSampleDocumentText(params: {
+    filename: string;
+    base64Data: string;
+  }): Promise<ExtractedSampleDocument> {
+    const ext = params.filename.split(".").pop()?.toLowerCase() ?? "txt";
+    let decoded = "";
+    try {
+      const payload = params.base64Data.includes("base64,")
+        ? params.base64Data.split("base64,")[1]
+        : params.base64Data;
+      decoded = decodeURIComponent(escape(atob(payload)));
+    } catch {
+      decoded = "## 会议概览\n- **会议主题**：示例项目评审\n- **参与人**：张三、李四\n\n## 核心结论\n- 确认一期范围";
+    }
+    return {
+      file_name: params.filename,
+      format: ext,
+      text: decoded,
+      char_count: decoded.length,
+    };
+  },
+
+  async distillTemplateFromSample(params: {
+    sampleText: string;
+    filenameHint?: string | null;
+    headerText?: string | null;
+    footerText?: string | null;
+    docxLayout?: DocxTemplateLayout | null;
+  }): Promise<DistilledTemplateDraft> {
+    const stem =
+      params.filenameHint?.replace(/\.[^.]+$/, "").trim() || "蒸馏文档模板";
+    return {
+      name: stem,
+      category: "自定义",
+      description: "基于历史样例文档蒸馏出的纯模板骨架，已剔除具体业务事实。",
+      default_style: "formal",
+      header_text: params.headerText ?? null,
+      footer_text: params.footerText ?? null,
+      docx_layout: params.docxLayout ?? null,
+      system_prompt:
+        "请基于模板骨架输出结构清晰的正式中文文档，按实际讨论内容动态增减列表与表格行数，不附带录音秒数时间戳。",
+      output_structure:
+        "## 基本信息\n- **主题**：【概括核心议题】\n- **日期**：YYYY-MM-DD\n- **参与人**：【列出参会人员姓名与角色】\n\n## 核心结论\n- 【按实际讨论内容分点总结核心结论】\n\n## 后续跟进\n| #No | 后续跟进 | 负责人 | 计划完成日期 |\n| --- | --- | --- | --- |\n| 1 | 【按实际沟通内容动态整理跟进事项，按需增减行数】 | 【负责人】 | YYYY-MM-DD |",
+      used_llm: true,
+    };
+  },
+
   async generateMeetingSummary(params: {
     noteId: string;
     recordingId: string;
     templateId: string;
     applyMode?: SummaryApplyMode | null;
+    writingStyle?: WritingStyle | null;
+    includeUserNotes?: boolean;
   }): Promise<Note> {
     const noteIdx = mockNotes.findIndex((n) => n.meta.id === params.noteId);
     if (noteIdx < 0) throw new Error(`未找到笔记: ${params.noteId}`);
     const tpl =
       mockTemplates.find((t) => t.id === params.templateId) ?? mockTemplates[0];
+    const today = new Date().toISOString().slice(0, 10);
     const chunks = [
-      `## ${tpl?.name ?? "会议纪要"}\n`,
-      `- **会议概览**：围绕离线双轨录音转写与模板化纪要整理达成一致 [00:01]\n`,
-      `- **核心结论**：采用本地 SenseVoice 离线识别 + 云端 LLM 模板整理，无损保留手写要点 [00:03]\n`,
-      `\n### 行动项\n`,
-      `- [ ] [我] 完成卡片语音条与时间戳跳转联调 [00:04]\n`,
+      `## 会议概览\n`,
+      `- **会议主题**：${tpl?.name ?? "项目同步会议"}\n`,
+      `- **会议时间**：${today}\n`,
+      `- **参与人**：我、客户方代表\n`,
+      `- **核心焦点**：离线双轨录音转写与模板化纪要整理方案确认\n\n`,
+      `## 核心结论\n`,
+      `- 采用本地 SenseVoice 离线识别 + 云端 LLM 模板整理，无损保留手写要点\n\n`,
+      `## 行动项与负责人\n`,
+      `- [ ] **[我]** 完成卡片语音条与纪要导出联调\n`,
     ];
     let full = "";
     for (const chunk of chunks) {
@@ -2494,6 +2780,74 @@ export const mockApi = {
     };
     mockNotes[noteIdx] = updated;
     return updated;
+  },
+
+  async listLearnedPreferences(): Promise<LearnedPreference[]> {
+    return mockLearnedPreferences.map((item) => ({ ...item }));
+  },
+
+  async listWritingStyles(): Promise<WritingStyleItem[]> {
+    return mockWritingStyles.map((item) => ({ ...item }));
+  },
+
+  async saveWritingStyle(input: SaveWritingStyleInput): Promise<WritingStyleItem> {
+    const nowIso = new Date().toISOString();
+    const id = input.id?.trim() || `style-${Math.random().toString(36).slice(2, 8)}`;
+    const existingIdx = mockWritingStyles.findIndex((s) => s.id === id);
+    const saved: WritingStyleItem = {
+      id,
+      name: input.name.trim(),
+      description: input.description.trim(),
+      prompt: input.prompt.trim(),
+      builtin: existingIdx >= 0 ? mockWritingStyles[existingIdx].builtin : false,
+      updated_at: nowIso,
+    };
+    if (existingIdx >= 0) {
+      mockWritingStyles[existingIdx] = saved;
+    } else {
+      mockWritingStyles.push(saved);
+    }
+    return { ...saved };
+  },
+
+  async deleteWritingStyle(id: string): Promise<WritingStyleItem[]> {
+    mockWritingStyles = mockWritingStyles.filter((s) => s.id !== id || s.builtin);
+    return mockWritingStyles.map((s) => ({ ...s }));
+  },
+
+  async resetBuiltinWritingStyle(id: string): Promise<WritingStyleItem> {
+    const preset = MOCK_BUILTIN_WRITING_STYLES.find((s) => s.id === id);
+    if (!preset) throw new Error(`未找到内置文风: ${id}`);
+    const reset = { ...preset };
+    const idx = mockWritingStyles.findIndex((s) => s.id === id);
+    if (idx >= 0) mockWritingStyles[idx] = reset;
+    else mockWritingStyles.unshift(reset);
+    return reset;
+  },
+
+  async confirmLearnedPreference(id: string): Promise<LearnedPreference[]> {
+    mockLearnedPreferences = mockLearnedPreferences.map((item) =>
+      item.id === id
+        ? {
+            ...item,
+            status: "active",
+            hits: Math.max(item.hits, 2),
+            synced_to_hotwords:
+              item.category === "terminology" ? true : item.synced_to_hotwords,
+            updated_at: new Date().toISOString(),
+          }
+        : item,
+    );
+    return mockLearnedPreferences.map((item) => ({ ...item }));
+  },
+
+  async deleteLearnedPreference(id: string): Promise<LearnedPreference[]> {
+    mockLearnedPreferences = mockLearnedPreferences.filter((item) => item.id !== id);
+    return mockLearnedPreferences.map((item) => ({ ...item }));
+  },
+
+  async clearLearnedPreferences(): Promise<void> {
+    mockLearnedPreferences = [];
   },
 
   async getAppInfo(): Promise<AppInfoDto> {

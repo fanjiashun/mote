@@ -25,6 +25,8 @@ interface MoteEditorProps {
   focusNonce?: number;
   /** 外部（如生成会议纪要写回正文）强制同步信号，原地 dispatch 替换内容并保留撤销栈 */
   externalSyncNonce?: number;
+  /** 可选：自定义空文档占位提示文案 */
+  placeholderText?: string;
   onChange: (nextBody: string) => void;
   onAssetInserted?: (relativePath: string) => void;
 }
@@ -43,6 +45,7 @@ export function MoteEditor({
   readOnly = false,
   focusNonce = 0,
   externalSyncNonce = 0,
+  placeholderText,
   onChange,
   onAssetInserted,
 }: MoteEditorProps) {
@@ -153,7 +156,7 @@ export function MoteEditor({
         EditorView.lineWrapping,
         EditorState.readOnly.of(readOnly),
         EditorView.editable.of(!readOnly),
-        cmPlaceholder(t("editor.placeholder")),
+        cmPlaceholder(placeholderText ?? t("editor.placeholder")),
         createLivePreviewExtension(vaultPath, readOnly),
         EditorView.domEventHandlers({
           compositionstart() {

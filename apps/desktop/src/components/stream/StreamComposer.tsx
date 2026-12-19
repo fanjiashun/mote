@@ -1,12 +1,12 @@
-import { useEffect, useRef, useState } from "react";
-import { Maximize2, CornerDownLeft, Mic, CheckSquare, Trash2, Sparkles } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import { Maximize2, CornerDownLeft, Mic, FileAudio, CheckSquare, Trash2, Sparkles } from "lucide-react";
 import { useMoteStore } from "@/store/useMoteStore";
 import { useI18n } from "@/i18n";
 import { isImeComposing } from "@/lib/ime";
 import { moteApi } from "@/lib/moteApi";
 import { getViewTopics, type SearchHit } from "@/types/mote";
 
-export function StreamComposer() {
+export const StreamComposer = React.memo(function StreamComposer() {
   const { t } = useI18n();
   const view = useMoteStore((s) => s.view);
   // 仅在回收站视角订阅轻量的布尔状态，普通视图 0 次无关卡片重绘
@@ -27,6 +27,7 @@ export function StreamComposer() {
   const openFocusDraft = useMoteStore((s) => s.openFocusDraft);
   const openFocusModal = useMoteStore((s) => s.openFocusModal);
   const createAndStartRecording = useMoteStore((s) => s.createAndStartRecording);
+  const createAndImportAudioFile = useMoteStore((s) => s.createAndImportAudioFile);
   const enterTrashSelectMode = useMoteStore((s) => s.enterTrashSelectMode);
   const exitTrashSelectMode = useMoteStore((s) => s.exitTrashSelectMode);
   const toggleSelectAllTrash = useMoteStore((s) => s.toggleSelectAllTrash);
@@ -223,6 +224,22 @@ export function StreamComposer() {
     }
   };
 
+  const handleQuickImportAudio = async () => {
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      const created = await createAndImportAudioFile({
+        initialBody: draft.trim(),
+        openFocus: true,
+      });
+      if (created) {
+        clearDraftState();
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const currentTopic = getViewTopics(view)[0] ?? null;
   const placeholderText = currentTopic
     ? t("composer.placeholderTopic", { topic: currentTopic })
@@ -247,6 +264,7 @@ export function StreamComposer() {
       <textarea
         ref={textareaRef}
         value={draft}
+        readOnly={submitting}
         onFocus={() => setFocused(true)}
         onBlur={() => setFocused(false)}
         onCompositionStart={() => {
@@ -254,11 +272,13 @@ export function StreamComposer() {
         }}
         onCompositionEnd={(e) => {
           composingRef.current = false;
+          if (submitting) return;
           const val = e.currentTarget.value;
           setDraft(val);
           setCommittedDraft(val);
         }}
         onChange={(e) => {
+          if (submitting) return;
           const val = e.target.value;
           setDraft(val);
           if (!composingRef.current) {
@@ -266,7 +286,7 @@ export function StreamComposer() {
           }
         }}
         onKeyDown={(e) => {
-          if (isImeComposing(e)) return;
+          if (submitting || isImeComposing(e)) return;
           if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
             e.preventDefault();
             void handleSubmit(false);
@@ -281,7 +301,9 @@ export function StreamComposer() {
         }}
         placeholder={placeholderText}
         rows={2}
-        className="w-full resize-none bg-transparent text-[15px] leading-[1.72] text-[var(--mote-text)] caret-[var(--mote-accent)] outline-none placeholder:text-[var(--mote-text-muted)]/65"
+        className={`w-full resize-none bg-transparent text-[15px] leading-[1.72] text-[var(--mote-text)] caret-[var(--mote-accent)] outline-none placeholder:text-[var(--mote-text-muted)]/65 ${
+          submitting ? "opacity-75" : ""
+        }`}
       />
 
       <div className="mt-1.5 flex items-center justify-between">
@@ -322,6 +344,17 @@ export function StreamComposer() {
             ) : (
               <Mic className="h-3.5 w-3.5" />
             )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleQuickImportAudio()}
+            disabled={submitting}
+            title={t("composer.importAudioTooltip")}
+            aria-label={t("composer.importAudioTooltip")}
+            className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--mote-text-muted)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)] disabled:opacity-40"
+          >
+            <FileAudio className="h-3.5 w-3.5" />
           </button>
 
           <button
@@ -376,4 +409,4 @@ export function StreamComposer() {
       )}
     </div>
   );
-}
+});

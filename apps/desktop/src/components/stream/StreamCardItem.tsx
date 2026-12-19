@@ -11,13 +11,19 @@ import {
   ChevronDown,
   ChevronUp,
   Mic,
+  FileAudio,
   Pencil,
   Copy,
+  FileDown,
   FolderOpen,
   Check,
   Plus,
   X,
   Hash,
+  Columns2,
+  NotebookPen,
+  FileText,
+  History,
 } from "lucide-react";
 import {
   openContextMenu,
@@ -30,6 +36,12 @@ import { useMoteStore } from "@/store/useMoteStore";
 import { useI18n } from "@/i18n";
 import { fileToBase64, isImeComposing } from "@/lib/ime";
 import { splitCardBody } from "@/lib/cardSplit";
+import {
+  buildExportDocxBody,
+  composeNoteBody,
+  parseNoteSections,
+  type DocxExportScope,
+} from "@/lib/noteSections";
 import { moteApi } from "@/lib/moteApi";
 import type { StreamCard } from "@/types/mote";
 
@@ -259,6 +271,7 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
 
   const vaultPath = useMoteStore((s) => s.vaultPath);
   const density = useMoteStore((s) => s.density);
+  const registerActiveEditorFlush = useMoteStore((s) => s.registerActiveEditorFlush);
   const storeEditing = useMoteStore((s) => !isTrash && s.editingCardId === noteId);
   const expanded = useMoteStore((s) => Boolean(s.expandedCardIds[noteId]));
   const relatedOpen = useMoteStore((s) => Boolean(s.openRelatedIds[noteId]));
@@ -292,6 +305,8 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
   );
 
   const [draft, setDraft] = useState(card.body);
+  const [activeSection, setActiveSection] = useState<"generated" | "notes">("generated");
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [focused, setFocused] = useState(false);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState((card.note.title ?? "").trim());
@@ -357,6 +372,8 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const latestBodyRef = useRef(card.body);
   const dirtyRef = useRef(false);
+  const activeSectionRef = useRef(activeSection);
+  activeSectionRef.current = activeSection;
   const titleInputRef = useRef<HTMLInputElement | null>(null);
   const titleCommittedRef = useRef(false);
   const editingTitleRef = useRef(false);
@@ -364,12 +381,24 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
   const prevDisplayTitleRef = useRef((card.note.title ?? "").trim());
   const cardRef = useRef<HTMLElement | null>(null);
   const timePopoverRef = useRef<HTMLDivElement | null>(null);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const previewRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const pendingCursorRef = useRef<number | null>(null);
   const preservedMinHeightRef = useRef<number>(0);
 
-  const long = useMemo(() => isLongCard(card.body), [card.body]);
+  const sections = useMemo(() => parseNoteSections(draft), [draft]);
+  const visibleBody = useMemo(() => {
+    if (sections.hasBoth) {
+      return activeSection === "generated" ? sections.generatedDoc : sections.handNotes;
+    }
+    if (sections.hasGenerated) {
+      return sections.generatedDoc;
+    }
+    return draft;
+  }, [sections, activeSection, draft]);
+
+  const long = useMemo(() => isLongCard(visibleBody), [visibleBody]);
   const compact = density === "compact" && !storeEditing;
   const isEditing = storeEditing || focused || editingTitle;
 
@@ -381,7 +410,8 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
     !compact &&
     !long &&
     !isMergeCandidate &&
-    !richSyntax;
+    !richSyntax &&
+    !sections.hasGenerated;
 
   const showTextarea = storeEditing;
 
@@ -414,7 +444,7 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
     el.style.height = "auto";
     const minH = preservedMinHeightRef.current > 0 ? preservedMinHeightRef.current : 24;
     el.style.height = `${Math.max(minH, el.scrollHeight)}px`;
-  }, [draft, showTextarea]);
+  }, [visibleBody, showTextarea]);
 
   // 点击切入编辑时，立即聚焦并将光标精准落到点击位置（含 WKWebView 首帧光标绘制兜底）
   useLayoutEffect(() => {
@@ -453,9 +483,12 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
     return () => window.cancelAnimationFrame(rafId);
   }, [storeEditing, noteId]);
 
-  const flushPendingSave = (): Promise<void> => {
-    if (titleInputRef.current && document.activeElement === titleInputRef.current) {
-      return commitTitleEdit();
+  const flushPendingSave = async (): Promise<void> => {
+    if (
+      editingTitleRef.current ||
+      (titleInputRef.current && document.activeElement === titleInputRef.current)
+    ) {
+      await commitTitleEdit();
     }
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);
@@ -463,10 +496,18 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
     }
     if (dirtyRef.current) {
       dirtyRef.current = false;
-      return useMoteStore.getState().saveCardContent(noteId, latestBodyRef.current);
+      await useMoteStore.getState().saveCardContent(noteId, latestBodyRef.current);
     }
-    return Promise.resolve();
   };
+
+  const flushPendingSaveRef = useRef(flushPendingSave);
+  flushPendingSaveRef.current = flushPendingSave;
+
+  // 卡片处于编辑态时向 store 注册活跃编辑器刷盘钩子，防止生成文档等操作读到未落盘手记
+  useEffect(() => {
+    if (!isEditing) return;
+    return registerActiveEditorFlush(noteId, () => flushPendingSaveRef.current());
+  }, [isEditing, noteId, registerActiveEditorFlush]);
 
   const handleAiOrganize = async () => {
     const currentTitle = editingTitle
@@ -538,15 +579,26 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
   }, [noteId]);
 
   useEffect(() => {
-    if (!timePopoverOpen) return;
+    if (!timePopoverOpen && !exportMenuOpen) return;
     const onDown = (e: MouseEvent) => {
-      if (timePopoverRef.current && !timePopoverRef.current.contains(e.target as Node)) {
+      if (
+        timePopoverOpen &&
+        timePopoverRef.current &&
+        !timePopoverRef.current.contains(e.target as Node)
+      ) {
         setTimePopoverOpen(false);
+      }
+      if (
+        exportMenuOpen &&
+        exportMenuRef.current &&
+        !exportMenuRef.current.contains(e.target as Node)
+      ) {
+        setExportMenuOpen(false);
       }
     };
     document.addEventListener("mousedown", onDown);
     return () => document.removeEventListener("mousedown", onDown);
-  }, [timePopoverOpen]);
+  }, [timePopoverOpen, exportMenuOpen]);
 
   const handleDraftChange = (nextBody: string) => {
     setDraft(nextBody);
@@ -557,6 +609,60 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
       dirtyRef.current = false;
       void useMoteStore.getState().saveCardContent(noteId, latestBodyRef.current);
     }, 450);
+  };
+
+  const handleVisibleBodyChange = (nextSlice: string) => {
+    const curParsed = parseNoteSections(latestBodyRef.current);
+    if (curParsed.hasBoth) {
+      const merged =
+        activeSectionRef.current === "generated"
+          ? composeNoteBody(curParsed.handNotes, nextSlice)
+          : composeNoteBody(nextSlice, curParsed.generatedDoc);
+      handleDraftChange(merged);
+      return;
+    }
+    if (curParsed.hasGenerated) {
+      handleDraftChange(composeNoteBody(curParsed.handNotes, nextSlice));
+      return;
+    }
+    handleDraftChange(nextSlice);
+  };
+
+  const runExportDocx = async (scope: DocxExportScope) => {
+    setExportMenuOpen(false);
+    const store = useMoteStore.getState();
+    const fullBody = latestBodyRef.current;
+    const exportTitle = (
+      editingTitleRef.current
+        ? titleDraftRef.current
+        : titleDraftRef.current || card.note.title || ""
+    ).trim();
+    const { exportBody, resolvedScope } = buildExportDocxBody(
+      fullBody,
+      scope,
+      t("card.exportDocxHeadingNotes"),
+    );
+    if (!exportTitle && !exportBody.trim()) {
+      store.showNotice(t("ctx.exportDocxEmpty"));
+      return;
+    }
+    try {
+      await flushPendingSave();
+      const res = await moteApi.exportNoteToDocx({
+        noteId,
+        title: exportTitle,
+        body: exportBody,
+        revealInFinder: true,
+        exportScope: resolvedScope,
+      });
+      if (res.saved) {
+        store.showNotice(
+          t("ctx.exportedDocx", { name: res.file_name || "document.docx" }),
+        );
+      }
+    } catch (err) {
+      store.showNotice(t("ctx.exportDocxFailed", { err: String(err) }));
+    }
   };
 
   const hasSelectionInsidePreview = () => {
@@ -604,17 +710,21 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
     if (rect && rect.height > 0) {
       preservedMinHeightRef.current = Math.min(rect.height, 420);
       const ratioY = (e.clientY - rect.top) / rect.height;
-      pendingCursorRef.current = estimateCursorOffset(latestBodyRef.current, ratioY);
+      pendingCursorRef.current = estimateCursorOffset(visibleBody, ratioY);
     } else {
       preservedMinHeightRef.current = 48;
-      pendingCursorRef.current = latestBodyRef.current.length;
+      pendingCursorRef.current = visibleBody.length;
     }
     useMoteStore.getState().setEditingCardId(noteId);
   };
 
   const handleTextareaBlur = (e: React.FocusEvent<HTMLTextAreaElement>) => {
     setFocused(false);
-    flushPendingSave();
+    void flushPendingSave().then(() => {
+      if (!isTrash) {
+        void moteApi.closeNoteHistorySession(noteId);
+      }
+    });
     preservedMinHeightRef.current = 0;
 
     // 焦点移向本卡片的标题输入框时，交给标题编辑态管理，不闪烁
@@ -640,18 +750,27 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
         const file = item.getAsFile();
         if (!file) continue;
         e.preventDefault();
+        const fallbackPos = textareaRef.current?.selectionStart ?? null;
         try {
           const base64Data = await fileToBase64(file);
           const filename = file.name || `paste-${Date.now()}.png`;
           const saved = await moteApi.saveAttachment({ noteId, filename, base64Data });
           const snippet = `\n![${filename.replace(/\.[^.]+$/, "")}](${saved.relative_path})\n`;
+          // 异步写附件完成后，基于最新的 latestBodyRef 重新解析当前可见分区，杜绝异步期间输入丢失
+          const curParsed = parseNoteSections(latestBodyRef.current);
+          const latestVisible = curParsed.hasBoth
+            ? activeSectionRef.current === "generated"
+              ? curParsed.generatedDoc
+              : curParsed.handNotes
+            : curParsed.hasGenerated
+              ? curParsed.generatedDoc
+              : latestBodyRef.current;
           const el = textareaRef.current;
-          const pos = el ? el.selectionStart : latestBodyRef.current.length;
-          const next =
-            latestBodyRef.current.slice(0, pos) +
-            snippet +
-            latestBodyRef.current.slice(pos);
-          handleDraftChange(next);
+          const rawPos = el ? el.selectionStart : (fallbackPos ?? latestVisible.length);
+          const pos = Math.max(0, Math.min(latestVisible.length, rawPos));
+          const nextSlice =
+            latestVisible.slice(0, pos) + snippet + latestVisible.slice(pos);
+          handleVisibleBodyChange(nextSlice);
         } catch {
           useMoteStore.getState().showNotice(t("card.pasteImageFailed"));
         }
@@ -662,19 +781,39 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
 
   const handleToggleTaskInPreview = useCallback(
     (lineIndex: number, nextChecked: boolean) => {
-      const normalized = latestBodyRef.current.replace(/\r\n/g, "\n");
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      dirtyRef.current = false;
+      const curParsed = parseNoteSections(latestBodyRef.current);
+      const targetText = curParsed.hasBoth
+        ? activeSection === "generated"
+          ? curParsed.generatedDoc
+          : curParsed.handNotes
+        : curParsed.hasGenerated
+          ? curParsed.generatedDoc
+          : latestBodyRef.current;
+      const normalized = targetText.replace(/\r\n/g, "\n");
       const lines = normalized.split("\n");
       if (lineIndex < 0 || lineIndex >= lines.length) return;
       lines[lineIndex] = lines[lineIndex].replace(
         /^(\s*[-*+]\s+)\[([ xX])\]/,
         `$1[${nextChecked ? "x" : " "}]`,
       );
-      const nextBody = lines.join("\n");
+      const nextSlice = lines.join("\n");
+      const nextBody = curParsed.hasBoth
+        ? activeSection === "generated"
+          ? composeNoteBody(curParsed.handNotes, nextSlice)
+          : composeNoteBody(nextSlice, curParsed.generatedDoc)
+        : curParsed.hasGenerated
+          ? composeNoteBody(curParsed.handNotes, nextSlice)
+          : nextSlice;
       latestBodyRef.current = nextBody;
       setDraft(nextBody);
       void useMoteStore.getState().saveCardContent(noteId, nextBody);
     },
-    [noteId],
+    [noteId, activeSection],
   );
 
   const rawTitle = (card.note.title ?? "").trim();
@@ -803,23 +942,64 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
       }
     };
 
+    const curSections = parseNoteSections(latestBodyRef.current);
+
     const handleRevealInFinder = async () => {
       try {
-        flushPendingSave();
+        await flushPendingSave();
         await moteApi.revealNoteInFinder(noteId, false);
       } catch (err) {
         store.showNotice(t("ctx.revealFailed", { err: String(err) }));
       }
     };
 
+    const exportEntries: ContextMenuEntry[] = curSections.hasBoth
+      ? [
+          {
+            type: "item",
+            id: "export-docx-generated",
+            label: t("ctx.exportDocxGenerated"),
+            icon: <Sparkles className="h-3.5 w-3.5" />,
+            onSelect: () => runExportDocx("generated"),
+          },
+          {
+            type: "item",
+            id: "export-docx-notes",
+            label: t("ctx.exportDocxNotes"),
+            icon: <NotebookPen className="h-3.5 w-3.5" />,
+            onSelect: () => runExportDocx("notes"),
+          },
+          {
+            type: "item",
+            id: "export-docx-all",
+            label: t("ctx.exportDocxAll"),
+            icon: <FileDown className="h-3.5 w-3.5" />,
+            onSelect: () => runExportDocx("all"),
+          },
+        ]
+      : [
+          {
+            type: "item",
+            id: "export-docx",
+            label: t("ctx.exportDocx"),
+            icon: <FileDown className="h-3.5 w-3.5" />,
+            onSelect: () =>
+              runExportDocx(curSections.hasGeneratedContent ? "generated" : "notes"),
+          },
+        ];
+
     const entries: ContextMenuEntry[] = [
       {
         type: "item",
         id: "focus",
-        label: t("ctx.focusEdit"),
-        icon: <Maximize2 className="h-3.5 w-3.5" />,
-        onSelect: () => {
-          flushPendingSave();
+        label: curSections.hasBoth ? t("card.compareSideBySide") : t("ctx.focusEdit"),
+        icon: curSections.hasBoth ? (
+          <Columns2 className="h-3.5 w-3.5" />
+        ) : (
+          <Maximize2 className="h-3.5 w-3.5" />
+        ),
+        onSelect: async () => {
+          await flushPendingSave();
           return store.openFocusModal(noteId);
         },
       },
@@ -832,16 +1012,39 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
       },
       {
         type: "item",
+        id: "history",
+        label: t("ctx.viewHistory"),
+        icon: <History className="h-3.5 w-3.5" />,
+        onSelect: () => {
+          void flushPendingSave().then(() => {
+            store.openHistoryDrawer(noteId);
+          });
+        },
+      },
+      ...exportEntries,
+      {
+        type: "item",
         id: "record",
         label: isRecordingThis ? t("ctx.stopRecording") : t("ctx.startRecording"),
         disabled: hasOtherRecording,
         icon: <Mic className="h-3.5 w-3.5" />,
-        onSelect: () => {
-          flushPendingSave();
+        onSelect: async () => {
+          await flushPendingSave();
           if (isRecordingThis) {
             return store.stopRecording();
           }
           return store.startRecordingForNote(noteId);
+        },
+      },
+      {
+        type: "item",
+        id: "import-audio",
+        label: t("ctx.importAudio"),
+        disabled: isRecordingThis,
+        icon: <FileAudio className="h-3.5 w-3.5" />,
+        onSelect: async () => {
+          await flushPendingSave();
+          return store.importAudioFileForNote(noteId);
         },
       },
       { type: "separator", id: "sep-1" },
@@ -850,8 +1053,8 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
         id: "edit-topics",
         label: t("ctx.editStreams"),
         icon: <Hash className="h-3.5 w-3.5" />,
-        onSelect: () => {
-          flushPendingSave();
+        onSelect: async () => {
+          await flushPendingSave();
           setTopicPickerOpen(true);
         },
       },
@@ -868,8 +1071,8 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
         id: "merge",
         label: t("ctx.mergeCard"),
         icon: <GitMerge className="h-3.5 w-3.5" />,
-        onSelect: () => {
-          flushPendingSave();
+        onSelect: async () => {
+          await flushPendingSave();
           store.startMergeFrom(noteId);
         },
       },
@@ -944,7 +1147,7 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
         }
       }}
       className={`mote-waterfall-card group relative px-5 hover:z-20 ${
-        timePopoverOpen || summaryPopoverOpen ? "z-30" : "z-0"
+        timePopoverOpen || summaryPopoverOpen || exportMenuOpen ? "z-30" : "z-0"
       } ${isBeingMerged ? "pointer-events-none opacity-0" : ""} ${
         compact ? "py-2.5" : "py-4"
       } mote-card-patina-${patina} ${isEditing ? "mote-card-editing" : ""} ${
@@ -1097,12 +1300,14 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={(e) => {
                     e.stopPropagation();
-                    flushPendingSave();
-                    if (isRecordingThis) {
-                      void useMoteStore.getState().stopRecording();
-                    } else {
-                      void useMoteStore.getState().startRecordingForNote(noteId);
-                    }
+                    void (async () => {
+                      await flushPendingSave();
+                      if (isRecordingThis) {
+                        await useMoteStore.getState().stopRecording();
+                      } else {
+                        await useMoteStore.getState().startRecordingForNote(noteId);
+                      }
+                    })();
                   }}
                   className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
                     isRecordingThis
@@ -1119,8 +1324,9 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={(e) => {
                     e.stopPropagation();
-                    flushPendingSave();
-                    void useMoteStore.getState().openFocusModal(noteId);
+                    void flushPendingSave().then(() =>
+                      useMoteStore.getState().openFocusModal(noteId),
+                    );
                   }}
                   className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--mote-text-muted)] hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
                 >
@@ -1178,8 +1384,9 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={(e) => {
                     e.stopPropagation();
-                    flushPendingSave();
-                    useMoteStore.getState().startMergeFrom(noteId);
+                    void flushPendingSave().then(() => {
+                      useMoteStore.getState().startMergeFrom(noteId);
+                    });
                   }}
                   className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--mote-text-muted)] hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
                 >
@@ -1198,6 +1405,65 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
                 >
                   <Scissors className="h-3.5 w-3.5" />
                 </button>
+
+                <div className="relative" ref={exportMenuRef}>
+                  <button
+                    type="button"
+                    title={t("card.exportDocxTooltip")}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (sections.hasBoth) {
+                        setExportMenuOpen((o) => !o);
+                      } else {
+                        void runExportDocx(
+                          sections.hasGeneratedContent ? "generated" : "notes",
+                        );
+                      }
+                    }}
+                    className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
+                      exportMenuOpen
+                        ? "bg-[var(--mote-active)] text-[var(--mote-accent)]"
+                        : "text-[var(--mote-text-muted)] hover:bg-[var(--mote-hover)] hover:text-[var(--mote-accent)]"
+                    }`}
+                  >
+                    <FileDown className="h-3.5 w-3.5" />
+                  </button>
+
+                  {exportMenuOpen && sections.hasBoth && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      onMouseDown={(e) => e.stopPropagation()}
+                      className="anim-qc-enter absolute right-0 top-7 z-40 w-48 overflow-hidden rounded-xl border border-[var(--mote-border-strong)] bg-[var(--mote-surface-elevated)] p-1 shadow-[var(--mote-shadow-float)]"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => void runExportDocx("generated")}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11.5px] text-[var(--mote-text)] transition-colors hover:bg-[var(--mote-hover)]"
+                      >
+                        <Sparkles className="h-3 w-3 shrink-0 text-[var(--mote-accent)]" />
+                        <span>{t("ctx.exportDocxGenerated")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void runExportDocx("notes")}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11.5px] text-[var(--mote-text)] transition-colors hover:bg-[var(--mote-hover)]"
+                      >
+                        <NotebookPen className="h-3 w-3 shrink-0 text-[var(--mote-text-secondary)]" />
+                        <span>{t("ctx.exportDocxNotes")}</span>
+                      </button>
+                      <div className="my-1 border-t border-[var(--mote-border)]" />
+                      <button
+                        type="button"
+                        onClick={() => void runExportDocx("all")}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11.5px] text-[var(--mote-text-secondary)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
+                      >
+                        <FileText className="h-3 w-3 shrink-0" />
+                        <span>{t("ctx.exportDocxAll")}</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
 
                 <button
                   type="button"
@@ -1287,12 +1553,68 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
         </div>
       )}
 
+      {/* 同时存在「AI 生成文档」与「我的手记」时，提供轻量切换胶囊与直达左右分栏对比入口 */}
+      {!compact && sections.hasBoth && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
+          className="mb-2 flex items-center justify-between gap-2 select-none"
+        >
+          <div className="inline-flex items-center rounded-lg border border-[var(--mote-border)] bg-[var(--mote-list)]/65 p-0.5 text-[11px]">
+            <button
+              type="button"
+              onClick={() => {
+                flushPendingSave();
+                setActiveSection("generated");
+              }}
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${
+                activeSection === "generated"
+                  ? "bg-[var(--mote-card-fresh)] font-medium text-[var(--mote-accent)] shadow-xs"
+                  : "text-[var(--mote-text-muted)] hover:text-[var(--mote-text)]"
+              }`}
+            >
+              <Sparkles className="h-2.5 w-2.5" />
+              <span>{t("card.tabGeneratedDoc")}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                flushPendingSave();
+                setActiveSection("notes");
+              }}
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${
+                activeSection === "notes"
+                  ? "bg-[var(--mote-card-fresh)] font-medium text-[var(--mote-text)] shadow-xs"
+                  : "text-[var(--mote-text-muted)] hover:text-[var(--mote-text)]"
+              }`}
+            >
+              <NotebookPen className="h-2.5 w-2.5" />
+              <span>{t("card.tabHandNotes")}</span>
+            </button>
+          </div>
+
+          <button
+            type="button"
+            title={t("card.compareSideBySideTooltip")}
+            onClick={() => {
+              void flushPendingSave().then(() =>
+                useMoteStore.getState().openFocusModal(noteId),
+              );
+            }}
+            className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-[var(--mote-text-muted)] transition-colors hover:bg-[var(--mote-accent-soft)] hover:text-[var(--mote-accent)]"
+          >
+            <Columns2 className="h-3 w-3" />
+            <span>{t("card.compareSideBySide")}</span>
+          </button>
+        </div>
+      )}
+
       {/* 正文区：普通短卡常驻 0ms 原生编辑；富渲染/长卡单击按落点行切入编辑 */}
       <div className="mote-card-body transition-opacity duration-150">
         {showTextarea ? (
           <textarea
             ref={textareaRef}
-            value={draft}
+            value={visibleBody}
             onFocus={() => {
               setFocused(true);
               if (patina > 0) {
@@ -1300,7 +1622,7 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
               }
             }}
             onBlur={handleTextareaBlur}
-            onChange={(e) => handleDraftChange(e.target.value)}
+            onChange={(e) => handleVisibleBodyChange(e.target.value)}
             onPaste={(e) => void handlePasteImage(e)}
             onKeyDown={(e) => {
               if (isImeComposing(e)) return;
@@ -1313,9 +1635,10 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
                 e.key.toLowerCase() === "f"
               ) {
                 e.preventDefault();
-                flushPendingSave();
                 textareaRef.current?.blur();
-                void useMoteStore.getState().openFocusModal(noteId);
+                void flushPendingSave().then(() =>
+                  useMoteStore.getState().openFocusModal(noteId),
+                );
               }
             }}
             className="block w-full resize-none overflow-hidden bg-transparent text-[14.5px] leading-[1.72] text-[var(--mote-text)] caret-[var(--mote-accent)] outline-none"
@@ -1410,7 +1733,7 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
             className={`relative cursor-text ${collapsed ? "max-h-[210px] overflow-hidden" : ""}`}
           >
             <SafeMarkdownPreview
-              body={card.body}
+              body={visibleBody}
               vaultPath={vaultPath}
               noteId={noteId}
               readOnly={isTrash}

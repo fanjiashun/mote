@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Search,
   Plus,
@@ -9,6 +9,8 @@ import {
   ShieldCheck,
   Trash2,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Pin,
   Pencil,
   Check,
@@ -36,7 +38,10 @@ interface TitleBarProps {
   canToggleSidebar: boolean;
 }
 
-export function TitleBar({ sidebarVisible, canToggleSidebar }: TitleBarProps) {
+export const TitleBar = React.memo(function TitleBar({
+  sidebarVisible,
+  canToggleSidebar,
+}: TitleBarProps) {
   const { t } = useI18n();
   const view = useMoteStore((s) => s.view);
   const density = useMoteStore((s) => s.density);
@@ -50,6 +55,12 @@ export function TitleBar({ sidebarVisible, canToggleSidebar }: TitleBarProps) {
   const setView = useMoteStore((s) => s.setView);
   const setDensity = useMoteStore((s) => s.setDensity);
   const setSidebarOpen = useMoteStore((s) => s.setSidebarOpen);
+  const canGoBack = useMoteStore((s) => s.navHistoryIndex > 0);
+  const canGoForward = useMoteStore(
+    (s) => s.navHistoryIndex < s.navHistory.length - 1,
+  );
+  const goBack = useMoteStore((s) => s.goBack);
+  const goForward = useMoteStore((s) => s.goForward);
   const pinStream = useMoteStore((s) => s.pinStream);
   const unpinStream = useMoteStore((s) => s.unpinStream);
   const deleteStream = useMoteStore((s) => s.deleteStream);
@@ -85,6 +96,7 @@ export function TitleBar({ sidebarVisible, canToggleSidebar }: TitleBarProps) {
   const newInputRef = useRef<HTMLInputElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const renameCommitGuardRef = useRef(false);
+  const prevSwitcherOpenRef = useRef(false);
 
   useEffect(() => {
     if (!menuOpen && !switcherOpen) return;
@@ -187,23 +199,35 @@ export function TitleBar({ sidebarVisible, canToggleSidebar }: TitleBarProps) {
     return list;
   }, [pinnedStreams, taxonomy, currentTopic, totalStreamCount, t]);
 
-  // 打开下拉时默认高亮当前所在瀑布流
+  // 仅在下拉刚打开时默认高亮当前所在瀑布流；菜单打开期间 Pin/Unpin 刷新列表不再重置 activeIdx
   useEffect(() => {
+    const wasOpen = prevSwitcherOpenRef.current;
+    prevSwitcherOpenRef.current = switcherOpen;
+
     if (!switcherOpen) {
       setConfirmDeleteStream(null);
       setRenamingStream(null);
       setRenameDraft("");
       return;
     }
-    const idx = options.findIndex((opt) =>
-      opt.kind === "all"
-        ? view.kind === "all"
-        : opt.kind === "explorer"
-          ? view.kind === "explorer"
-          : currentTopic === opt.name,
-    );
-    setActiveIdx(idx >= 0 ? idx : 0);
+
+    if (!wasOpen) {
+      const idx = options.findIndex((opt) =>
+        opt.kind === "all"
+          ? view.kind === "all"
+          : opt.kind === "explorer"
+            ? view.kind === "explorer"
+            : currentTopic === opt.name,
+      );
+      setActiveIdx(idx >= 0 ? idx : 0);
+    }
   }, [switcherOpen, options, view, currentTopic]);
+
+  // 列表条目减少时仅做越界夹紧
+  useEffect(() => {
+    if (!switcherOpen || options.length === 0) return;
+    setActiveIdx((prev) => (prev >= options.length ? options.length - 1 : prev));
+  }, [switcherOpen, options.length]);
 
   // 下拉面板键盘导航
   useEffect(() => {
@@ -314,6 +338,31 @@ export function TitleBar({ sidebarVisible, canToggleSidebar }: TitleBarProps) {
         className={`flex min-w-0 items-center gap-1 ${sidebarVisible ? "pl-1" : "pl-[72px]"}`}
         data-tauri-drag-region
       >
+        {!sidebarVisible && (
+          <div className="flex items-center gap-0.5">
+            <button
+              type="button"
+              disabled={!canGoBack}
+              onClick={() => void goBack()}
+              title={t("nav.back")}
+              aria-label={t("nav.back")}
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--mote-text-secondary)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)] disabled:pointer-events-none disabled:opacity-30"
+            >
+              <ChevronLeft className="h-4 w-4" strokeWidth={1.8} />
+            </button>
+            <button
+              type="button"
+              disabled={!canGoForward}
+              onClick={() => void goForward()}
+              title={t("nav.forward")}
+              aria-label={t("nav.forward")}
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--mote-text-secondary)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)] disabled:pointer-events-none disabled:opacity-30"
+            >
+              <ChevronRight className="h-4 w-4" strokeWidth={1.8} />
+            </button>
+          </div>
+        )}
+
         {!sidebarVisible && canToggleSidebar && (
           <button
             type="button"
@@ -714,4 +763,4 @@ export function TitleBar({ sidebarVisible, canToggleSidebar }: TitleBarProps) {
       </div>
     </header>
   );
-}
+});

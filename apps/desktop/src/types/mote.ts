@@ -296,6 +296,7 @@ export interface GlobalConfig {
   asr_api_model?: string | null;
   asr_api_prompt?: string | null;
   recording_default_template?: string;
+  document_writing_style?: WritingStyle;
   auto_check_updates?: boolean;
   ignored_update_version?: string | null;
 }
@@ -614,11 +615,80 @@ export interface StopRecordingResult {
   segments: TranscriptSegment[];
 }
 
+export interface ImportRecordingResult {
+  note: Note;
+  recording: RecordingMeta;
+  audio_abs_path: string;
+  source_file_name: string;
+}
+
 export interface TranscriptResponse {
   recording: RecordingMeta;
   audio_abs_path: string;
   segments: TranscriptSegment[];
   raw_markdown: string;
+}
+
+export type DocxRowKind =
+  | "normal"
+  | "spacer"
+  | "dynamic_header"
+  | "dynamic_template_row"
+  | "dropped_sample_row";
+
+export type DocxCellRole =
+  | "static_label"
+  | "field_slot"
+  | "rich_block_slot"
+  | "dynamic_cell"
+  | "spacer";
+
+export interface DocxCellLayout {
+  cell_index: number;
+  colspan: number;
+  rowspan: number;
+  vmerge_continue?: boolean;
+  bg_color?: string | null;
+  align?: string | null;
+  bold?: boolean;
+  role: DocxCellRole;
+  label_text: string;
+  slot_key?: string | null;
+  preserve_prefix?: string | null;
+  placeholder: string;
+  sub_headings?: string[];
+}
+
+export interface DocxRowLayout {
+  row_index: number;
+  kind: DocxRowKind;
+  cells: DocxCellLayout[];
+}
+
+export interface DocxDynamicTableGroup {
+  section_key: string;
+  header_row_index: number;
+  template_row_index: number;
+  drop_row_indices: number[];
+  columns: string[];
+}
+
+export interface DocxTableLayout {
+  table_index: number;
+  col_count: number;
+  col_width_percents: number[];
+  has_double_border?: boolean;
+  rows: DocxRowLayout[];
+  dynamic_groups: DocxDynamicTableGroup[];
+}
+
+export interface DocxTemplateLayout {
+  has_tables: boolean;
+  header_text?: string | null;
+  footer_text?: string | null;
+  has_header_media?: boolean;
+  has_footer_media?: boolean;
+  tables: DocxTableLayout[];
 }
 
 export interface MeetingTemplate {
@@ -627,6 +697,11 @@ export interface MeetingTemplate {
   description: string;
   category: string;
   builtin: boolean;
+  default_style?: string | null;
+  header_text?: string | null;
+  footer_text?: string | null;
+  has_docx_template?: boolean;
+  docx_layout?: DocxTemplateLayout | null;
   system_prompt: string;
   output_structure: string;
   updated_at: string;
@@ -637,6 +712,11 @@ export interface SaveTemplateInput {
   name: string;
   description: string;
   category: string;
+  default_style?: string | null;
+  header_text?: string | null;
+  footer_text?: string | null;
+  docx_template_base64?: string | null;
+  docx_layout?: DocxTemplateLayout | null;
   system_prompt: string;
   output_structure: string;
 }
@@ -653,6 +733,17 @@ export interface RecordingSegmentEvent {
   recording_id: string;
   note_id: string;
   segment: TranscriptSegment;
+}
+
+export interface RetranscribeProgressEvent {
+  note_id: string;
+  recording_id: string;
+  preset: AsrPreset;
+  processed_ms: number;
+  total_ms: number;
+  percent: number;
+  new_segments: TranscriptSegment[];
+  total_segments: number;
 }
 
 export interface RecordingErrorEvent {
@@ -714,4 +805,105 @@ export interface AppInfoDto {
   repository_url: string;
   releases_url: string;
   cli_version?: string | null;
+}
+
+export interface ExportDocxResult {
+  saved: boolean;
+  path?: string | null;
+  file_name?: string | null;
+}
+
+export type WritingStyle = string;
+
+export interface WritingStyleItem {
+  id: string;
+  name: string;
+  description: string;
+  prompt: string;
+  builtin: boolean;
+  updated_at: string;
+}
+
+export interface SaveWritingStyleInput {
+  id?: string | null;
+  name: string;
+  description: string;
+  prompt: string;
+}
+
+export type PreferenceCategory = "structure" | "tone" | "terminology";
+export type PreferenceStatus = "candidate" | "active";
+
+export interface LearnedPreference {
+  id: string;
+  category: PreferenceCategory;
+  scope: string;
+  rule: string;
+  wrong_term?: string | null;
+  correct_term?: string | null;
+  hits: number;
+  status: PreferenceStatus;
+  synced_to_hotwords: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LearnedPreferencesUpdatedEvent {
+  added_candidates: number;
+  updated_hits: number;
+  promoted_to_active: number;
+  newly_synced_hotwords: string[];
+}
+
+export interface ExtractedSampleDocument {
+  file_name: string;
+  format: string;
+  text: string;
+  char_count: number;
+  header_text?: string | null;
+  footer_text?: string | null;
+  docx_layout?: DocxTemplateLayout | null;
+}
+
+export interface DistilledTemplateDraft {
+  name: string;
+  category: string;
+  description: string;
+  default_style?: string | null;
+  header_text?: string | null;
+  footer_text?: string | null;
+  docx_layout?: DocxTemplateLayout | null;
+  system_prompt: string;
+  output_structure: string;
+  used_llm: boolean;
+}
+
+export type RevisionSource =
+  | "create"
+  | "edit"
+  | "ai_generate"
+  | "delete_notes"
+  | "delete_generated"
+  | "restore"
+  | "external_edit";
+
+export interface NoteRevisionSummary {
+  id: number;
+  note_id: string;
+  note_title: string;
+  primary_topic: string;
+  source: RevisionSource;
+  detail: string;
+  created_at: string;
+  updated_at: string;
+  before_title: string;
+  after_title: string;
+  added_chars: number;
+  removed_chars: number;
+}
+
+export interface NoteRevisionDetail {
+  summary: NoteRevisionSummary;
+  before_body: string;
+  after_body: string;
 }

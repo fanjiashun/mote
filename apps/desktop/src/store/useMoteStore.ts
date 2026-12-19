@@ -1,6 +1,8 @@
 import { create } from "zustand";
 import { moteApi, subscribeEvent } from "@/lib/moteApi";
 import { audioPlayer } from "@/lib/audioPlayer";
+import { hasRemoteAsrConfig } from "@/lib/asrProviders";
+import { composeNoteBody, parseNoteSections } from "@/lib/noteSections";
 import { translate } from "@/i18n";
 import {
   captureCardRect,
@@ -21,6 +23,10 @@ import type {
   ClassificationAuditProgress,
   ClassificationAuditReport,
   GlobalConfig,
+  ImportRecordingResult,
+  LearnedPreference,
+  LearnedPreferencesUpdatedEvent,
+  RevisionSource,
   MeetingSummaryDeltaEvent,
   MeetingTemplate,
   Note,
@@ -30,8 +36,10 @@ import type {
   RecordingLevelEvent,
   RecordingMeta,
   RecordingSegmentEvent,
+  RetranscribeProgressEvent,
   RelatedNotesResult,
   SaveTemplateInput,
+  SaveWritingStyleInput,
   SidebarView,
   StreamCard,
   StreamDensity,
@@ -45,6 +53,8 @@ import type {
   TranscriptResponse,
   TranscriptSegment,
   UpdateStateDto,
+  WritingStyle,
+  WritingStyleItem,
 } from "@/types/mote";
 import {
   getViewTopics,
@@ -86,10 +96,26 @@ export interface GeneratingSummaryState {
   preview: string;
 }
 
+export interface RetranscribeProgressState {
+  preset: AsrPreset;
+  processedMs: number;
+  totalMs: number;
+  percent: number;
+  totalSegments: number;
+  liveSegments: TranscriptSegment[];
+  cancelling: boolean;
+}
+
 export interface AudioSeekTarget {
   noteId: string;
   seconds: number;
   nonce: number;
+}
+
+export interface FocusBodySyncEvent {
+  noteId: string;
+  nonce: number;
+  source: "summary" | "restore";
 }
 
 export interface UndoToastState {
@@ -228,6 +254,115 @@ function compareStreamCardsDesc(a: StreamCard, b: StreamCard): number {
   return cmp !== 0 ? cmp : b.note.id.localeCompare(a.note.id);
 }
 
+/**
+ * 利用 streamOrderIds 已按倒序排列的特性二分查找并原位插入单条卡片；
+ * 若检测到缺失元数据或两端失序，则安全回退全量排序兜底。
+ */
+function insertCardIdSorted(
+  orderIds: string[],
+  cardsById: Record<string, StreamCard>,
+  newId: string,
+): void {
+  const fallbackSort = () => {
+    orderIds.push(newId);
+    orderIds.sort((aId, bId) => {
+      const ca = cardsById[aId];
+      const cb = cardsById[bId];
+      if (!ca && !cb) return 0;
+      if (!ca) return 1;
+      if (!cb) return -1;
+      return compareStreamCardsDesc(ca, cb);
+    });
+  };
+
+  const newCard = cardsById[newId];
+  if (!newCard) {
+    orderIds.push(newId);
+    return;
+  }
+
+  if (orderIds.length >= 2) {
+    const first = cardsById[orderIds[0]];
+    const last = cardsById[orderIds[orderIds.length - 1]];
+    if (!first || !last || compareStreamCardsDesc(first, last) > 0) {
+      fallbackSort();
+      return;
+    }
+  }
+
+  let lo = 0;
+  let hi = orderIds.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const midCard = cardsById[orderIds[mid]];
+    if (!midCard) {
+      fallbackSort();
+      return;
+    }
+    if (compareStreamCardsDesc(newCard, midCard) < 0) {
+      hi = mid;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  orderIds.splice(lo, 0, newId);
+}
+
+const MAX_RELATED_CACHE = 200;
+const MAX_RECORDINGS_CACHE = 300;
+const MAX_AUTO_ORGANIZED_SNAP_CACHE = 500;
+const MAX_EXPANDED_CARDS_CACHE = 300;
+const MAX_OPEN_RELATED_CACHE = 200;
+
+function upsertLruRecord<V>(
+  record: Record<string, V>,
+  key: string,
+  value: V,
+  maxSize: number,
+): Record<string, V> {
+  const next: Record<string, V> = { ...record };
+  if (key in next) {
+    delete next[key];
+  }
+  next[key] = value;
+  const keys = Object.keys(next);
+  if (keys.length > maxSize) {
+    const overflow = keys.length - maxSize;
+    for (let i = 0; i < overflow; i++) {
+      delete next[keys[i]];
+    }
+  }
+  return next;
+}
+
+function trimLruRecord<V>(
+  record: Record<string, V>,
+  maxSize: number,
+): Record<string, V> {
+  const keys = Object.keys(record);
+  if (keys.length <= maxSize) return record;
+  const next: Record<string, V> = { ...record };
+  const overflow = keys.length - maxSize;
+  for (let i = 0; i < overflow; i++) {
+    delete next[keys[i]];
+  }
+  return next;
+}
+
+function pruneRecordKeys<V>(
+  record: Record<string, V>,
+  idsToRemove: Iterable<string>,
+): Record<string, V> {
+  let next: Record<string, V> | null = null;
+  for (const id of idsToRemove) {
+    if (id in record) {
+      if (!next) next = { ...record };
+      delete next[id];
+    }
+  }
+  return next ?? record;
+}
+
 export const RECENT_DEFAULT_LIMIT = 10;
 const RECENT_PAGE_SIZE = 20;
 const RECENT_MAX_ITEMS = 200;
@@ -350,6 +485,11 @@ interface MoteStoreState {
   quickSearchInitialTopics: string[] | null;
   settingsOpen: boolean;
   settingsInitialTab: SettingsTabId;
+  /** 浏览器风格页面导航历史栈（仅记录视图/设置/全屏笔记跳转，上限 50 步，不干扰编辑器撤销栈） */
+  navHistory: NavHistoryEntry[];
+  navHistoryIndex: number;
+  /** 单篇笔记修改记录时间轴抽屉目标笔记 ID */
+  historyDrawerNoteId: string | null;
   organizingNoteId: string | null;
   // 老文件分类体检与变更账单状态
   auditModalOpen: boolean;
@@ -373,15 +513,19 @@ interface MoteStoreState {
   asrDownloadingPreset: AsrPreset | null;
   asrSmokeTestByPreset: Partial<Record<AsrPreset, AsrSmokeTestResult>>;
   retranscribingByRecording: Record<string, AsrPreset>;
+  retranscribeProgressByRecording: Record<string, RetranscribeProgressState>;
+  importingAudioByNote: Record<string, boolean>;
   audioPermissions: AudioPermissionStatus | null;
   activeRecording: ActiveRecordingState | null;
   recordingLevels: { mic_level: number; system_level: number; elapsed_secs: number };
   liveSegments: TranscriptSegment[];
   noteRecordingsByNoteId: Record<string, RecordingMeta[]>;
   templates: MeetingTemplate[];
+  writingStyles: WritingStyleItem[];
+  learnedPreferences: LearnedPreference[];
   generatingSummary: GeneratingSummaryState | null;
   audioSeekTarget: AudioSeekTarget | null;
-  focusBodySyncNonce: number;
+  focusBodySyncEvent: FocusBodySyncEvent | null;
 
   undoToast: UndoToastState | null;
   noticeToast: NoticeToastState | null;
@@ -442,6 +586,7 @@ interface MoteStoreState {
       title?: string | null;
       topics?: string[] | null;
       lockTopics?: boolean;
+      forceAllView?: boolean;
       fromDraftSessionId?: string;
       skipAutoOrganize?: boolean;
     },
@@ -452,16 +597,35 @@ interface MoteStoreState {
     opts?: { preferTopic?: boolean },
   ) => Promise<void>;
   setEditingCardId: (id: string | null) => void;
-  openFocusModal: (id: string) => Promise<void>;
+  registerActiveEditorFlush: (
+    noteId: string,
+    flushFn: () => Promise<void>,
+  ) => () => void;
+  flushActiveEditorForNote: (noteId: string) => Promise<void>;
+  openFocusModal: (id: string) => Promise<boolean>;
   openFocusDraft: () => void;
   updateFocusDraftMeta: (patch: { topics?: string[]; topicsLocked?: boolean }) => void;
   closeFocusModal: () => void;
+  goBack: () => Promise<void>;
+  goForward: () => Promise<void>;
   toggleCardExpanded: (id: string) => void;
   toggleCardRelated: (id: string) => Promise<void>;
   touchCard: (id: string) => void;
   focusComposer: () => void;
 
-  saveCardContent: (id: string, body: string, title?: string | null) => Promise<void>;
+  saveCardContent: (
+    id: string,
+    body: string,
+    title?: string | null,
+    opts?: { revisionSource?: RevisionSource },
+  ) => Promise<void>;
+  openHistoryDrawer: (noteId: string) => void;
+  closeHistoryDrawer: () => void;
+  restoreNoteRevision: (
+    noteId: string,
+    revisionId: number,
+    restoreTarget?: "before" | "after",
+  ) => Promise<Note | null>;
   updateCardMeta: (
     id: string,
     patch: {
@@ -530,7 +694,19 @@ interface MoteStoreState {
     recordingId: string;
     presetOverride?: AsrPreset | null;
   }) => Promise<TranscriptResponse | null>;
+  cancelRetranscribeRecording: (params: {
+    noteId: string;
+    recordingId: string;
+  }) => Promise<void>;
   refreshTemplates: () => Promise<void>;
+  refreshWritingStyles: () => Promise<void>;
+  saveWritingStyle: (input: SaveWritingStyleInput) => Promise<WritingStyleItem>;
+  deleteWritingStyle: (id: string) => Promise<void>;
+  resetBuiltinWritingStyle: (id: string) => Promise<WritingStyleItem>;
+  refreshLearnedPreferences: () => Promise<void>;
+  confirmLearnedPreference: (id: string) => Promise<void>;
+  deleteLearnedPreference: (id: string) => Promise<void>;
+  clearLearnedPreferences: () => Promise<void>;
   saveMeetingTemplate: (input: SaveTemplateInput) => Promise<MeetingTemplate>;
   deleteMeetingTemplate: (id: string) => Promise<void>;
   resetBuiltinTemplate: (id: string) => Promise<MeetingTemplate>;
@@ -542,16 +718,27 @@ interface MoteStoreState {
   createAndStartRecording: (opts?: {
     initialBody?: string;
     openFocus?: boolean;
+    fromGlobalEntry?: boolean;
   }) => Promise<Note | null>;
   pauseRecording: () => Promise<void>;
   resumeRecording: () => Promise<void>;
   stopRecording: () => Promise<void>;
+  importAudioFileForNote: (
+    noteId: string,
+    opts?: { sourcePath?: string; autoTranscribe?: boolean },
+  ) => Promise<ImportRecordingResult | null>;
+  createAndImportAudioFile: (opts?: {
+    initialBody?: string;
+    openFocus?: boolean;
+  }) => Promise<Note | null>;
   deleteRecording: (noteId: string, recordingId: string) => Promise<void>;
   generateSummary: (params: {
     noteId: string;
     recordingId: string;
     templateId: string;
     applyMode?: SummaryApplyMode;
+    writingStyle?: WritingStyle | null;
+    includeUserNotes?: boolean;
   }) => Promise<Note | null>;
   seekCardAudio: (noteId: string, seconds: number) => void;
 
@@ -565,16 +752,261 @@ interface MoteStoreState {
 }
 
 let undoTimer: ReturnType<typeof setTimeout> | null = null;
+let navApplyEpoch = 0;
+let navApplyDepth = 0;
+const MAX_NAV_HISTORY = 50;
+
+export interface NavHistoryEntry {
+  view: SidebarView;
+  lens: StreamLens;
+  settingsOpen: boolean;
+  settingsTab: SettingsTabId;
+  focusNoteId: string | null;
+}
+
+function cloneSidebarView(view: SidebarView): SidebarView {
+  if (view.kind === "topic") return { kind: "topic", topic: view.topic };
+  return { kind: view.kind };
+}
+
+function cloneStreamLens(lens: StreamLens): StreamLens {
+  return { ...lens };
+}
+
+function isSameSidebarView(a: SidebarView, b: SidebarView): boolean {
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "topic" && b.kind === "topic") return a.topic === b.topic;
+  return true;
+}
+
+function isSameStreamLens(a: StreamLens, b: StreamLens): boolean {
+  return (
+    a.query === b.query &&
+    a.hasTodo === b.hasTodo &&
+    a.hasImage === b.hasImage &&
+    a.hasCode === b.hasCode &&
+    a.hasLink === b.hasLink &&
+    a.uncategorizedOnly === b.uncategorizedOnly &&
+    a.noteKind === b.noteKind
+  );
+}
+
+function isSameNavEntry(a: NavHistoryEntry, b: NavHistoryEntry): boolean {
+  return (
+    a.settingsOpen === b.settingsOpen &&
+    (!a.settingsOpen || a.settingsTab === b.settingsTab) &&
+    a.focusNoteId === b.focusNoteId &&
+    isSameSidebarView(a.view, b.view) &&
+    isSameStreamLens(a.lens, b.lens)
+  );
+}
+
+function isOnlyLensQueryRefinement(prev: NavHistoryEntry, next: NavHistoryEntry): boolean {
+  return (
+    !prev.settingsOpen &&
+    !next.settingsOpen &&
+    prev.focusNoteId === null &&
+    next.focusNoteId === null &&
+    isSameSidebarView(prev.view, next.view) &&
+    prev.lens.hasTodo === next.lens.hasTodo &&
+    prev.lens.hasImage === next.lens.hasImage &&
+    prev.lens.hasCode === next.lens.hasCode &&
+    prev.lens.hasLink === next.lens.hasLink &&
+    prev.lens.uncategorizedOnly === next.lens.uncategorizedOnly &&
+    prev.lens.noteKind === next.lens.noteKind &&
+    prev.lens.query.trim().length > 0 &&
+    next.lens.query.trim().length > 0 &&
+    prev.lens.query !== next.lens.query
+  );
+}
+
+function buildNextNavStack(
+  history: NavHistoryEntry[],
+  index: number,
+  rawEntry: NavHistoryEntry,
+): { navHistory: NavHistoryEntry[]; navHistoryIndex: number } | null {
+  if (navApplyDepth > 0) return null;
+  const entry: NavHistoryEntry = {
+    view: cloneSidebarView(rawEntry.view),
+    lens: cloneStreamLens(rawEntry.lens),
+    settingsOpen: rawEntry.settingsOpen,
+    settingsTab: rawEntry.settingsTab,
+    focusNoteId: rawEntry.focusNoteId,
+  };
+  const current = history[index];
+  if (current && isSameNavEntry(current, entry)) return null;
+
+  // 搜索关键词连续输入微调时原地替换当前帧，防止输入 4 个字压出 4 条历史
+  if (current && isOnlyLensQueryRefinement(current, entry)) {
+    const replaced = history.slice(0, index + 1);
+    replaced[index] = entry;
+    return { navHistory: replaced, navHistoryIndex: index };
+  }
+
+  let next = history.slice(0, index + 1);
+  next.push(entry);
+  if (next.length > MAX_NAV_HISTORY) {
+    next = next.slice(next.length - MAX_NAV_HISTORY);
+  }
+  return { navHistory: next, navHistoryIndex: next.length - 1 };
+}
+
+function makeDefaultNavEntry(): NavHistoryEntry {
+  return {
+    view: { kind: "all" },
+    lens: { ...EMPTY_LENS },
+    settingsOpen: false,
+    settingsTab: "general",
+    focusNoteId: null,
+  };
+}
+
+function pruneNavHistoryByPredicate(
+  history: NavHistoryEntry[],
+  index: number,
+  shouldRemove: (entry: NavHistoryEntry) => boolean,
+): { navHistory: NavHistoryEntry[]; navHistoryIndex: number } | null {
+  if (!history.some(shouldRemove)) return null;
+  const next: NavHistoryEntry[] = [];
+  let newIndex = 0;
+  for (let i = 0; i < history.length; i++) {
+    const entry = history[i];
+    if (shouldRemove(entry)) continue;
+    const prev = next[next.length - 1];
+    if (!prev || !isSameNavEntry(prev, entry)) {
+      next.push(entry);
+    }
+    if (i <= index) {
+      newIndex = next.length - 1;
+    }
+  }
+  if (next.length === 0) {
+    return { navHistory: [makeDefaultNavEntry()], navHistoryIndex: 0 };
+  }
+  return {
+    navHistory: next,
+    navHistoryIndex: Math.max(0, Math.min(newIndex, next.length - 1)),
+  };
+}
+
+function pruneNavHistoryForDeletedNotes(
+  history: NavHistoryEntry[],
+  index: number,
+  deletedIds: Iterable<string>,
+): { navHistory: NavHistoryEntry[]; navHistoryIndex: number } | null {
+  const idSet = new Set(deletedIds);
+  if (idSet.size === 0) return null;
+  return pruneNavHistoryByPredicate(
+    history,
+    index,
+    (entry) => Boolean(entry.focusNoteId && idSet.has(entry.focusNoteId)),
+  );
+}
+
+function rewriteNavHistoryTopic(
+  history: NavHistoryEntry[],
+  index: number,
+  fromTopic: string,
+  toTopic: string | null,
+): { navHistory: NavHistoryEntry[]; navHistoryIndex: number } | null {
+  let changed = false;
+  const next: NavHistoryEntry[] = [];
+  let newIndex = 0;
+  for (let i = 0; i < history.length; i++) {
+    const entry = history[i];
+    let updated = entry;
+    if (entry.view.kind === "topic" && entry.view.topic === fromTopic) {
+      changed = true;
+      updated = {
+        ...entry,
+        view: toTopic ? { kind: "topic", topic: toTopic } : { kind: "all" },
+      };
+    }
+    const prev = next[next.length - 1];
+    if (!prev || !isSameNavEntry(prev, updated)) {
+      next.push(updated);
+    }
+    if (i <= index) {
+      newIndex = next.length - 1;
+    }
+  }
+  if (!changed) return null;
+  if (next.length === 0) {
+    return { navHistory: [makeDefaultNavEntry()], navHistoryIndex: 0 };
+  }
+  return {
+    navHistory: next,
+    navHistoryIndex: Math.max(0, Math.min(newIndex, next.length - 1)),
+  };
+}
 let noticeTimer: ReturnType<typeof setTimeout> | null = null;
 let highlightTimer: ReturnType<typeof setTimeout> | null = null;
 let autoUpdateTimer: ReturnType<typeof setTimeout> | null = null;
 let selfMutationIgnoreUntil = 0;
-let voiceEventUnsubscribers: Array<() => void> = [];
+const voiceEventUnsubscribersByName = new Map<string, () => void>();
 const AUTO_UPDATE_CHECK_DELAY_MS = 8_000;
 const AUTO_UPDATE_COOLDOWN_MS = 12 * 60 * 60 * 1000;
 const LAST_AUTO_UPDATE_KEY = "mote.lastAutoUpdateCheckAt";
 const noteRecordingsInFlight = new Map<string, Promise<RecordingMeta[]>>();
+let createAndStartRecordingInFlight = false;
 let configSaveChain: Promise<unknown> = Promise.resolve();
+
+interface PendingRetranscribeBuffer {
+  preset: AsrPreset;
+  processedMs: number;
+  totalMs: number;
+  percent: number;
+  totalSegments: number;
+  bufferedSegments: TranscriptSegment[];
+}
+
+const RETRANSCRIBE_FLUSH_INTERVAL_MS = 150;
+const retranscribeProgressBuffers = new Map<string, PendingRetranscribeBuffer>();
+let retranscribeFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+function flushRetranscribeProgressBuffers(
+  set: (
+    partial:
+      | Partial<MoteStoreState>
+      | ((state: MoteStoreState) => Partial<MoteStoreState> | MoteStoreState),
+  ) => void,
+) {
+  if (retranscribeFlushTimer) {
+    clearTimeout(retranscribeFlushTimer);
+    retranscribeFlushTimer = null;
+  }
+  if (retranscribeProgressBuffers.size === 0) return;
+
+  const entries = Array.from(retranscribeProgressBuffers.entries());
+  retranscribeProgressBuffers.clear();
+
+  set((s) => {
+    let nextProgressMap: Record<string, RetranscribeProgressState> | null = null;
+    for (const [key, buf] of entries) {
+      if (!s.retranscribingByRecording[key]) continue;
+      if (!nextProgressMap) {
+        nextProgressMap = { ...s.retranscribeProgressByRecording };
+      }
+      const prev = nextProgressMap[key];
+      const nextLive =
+        buf.bufferedSegments.length > 0
+          ? [...(prev?.liveSegments ?? []), ...buf.bufferedSegments]
+          : (prev?.liveSegments ?? []);
+      nextProgressMap[key] = {
+        preset: buf.preset,
+        processedMs: buf.processedMs,
+        totalMs: buf.totalMs,
+        percent: buf.percent,
+        totalSegments: Math.max(buf.totalSegments, nextLive.length),
+        liveSegments: nextLive,
+        cancelling: prev?.cancelling ?? false,
+      };
+    }
+    return nextProgressMap
+      ? { retranscribeProgressByRecording: nextProgressMap }
+      : s;
+  });
+}
 
 // 全链路异步竞态版本号：任何视图/筛选/锚点切换递增 streamEpoch，过期 IPC 返回一律丢弃
 let streamEpoch = 0;
@@ -582,7 +1014,17 @@ let explorerEpoch = 0;
 let explorerQueryTimer: ReturnType<typeof setTimeout> | null = null;
 let recentEpoch = 0;
 let focusModalEpoch = 0;
+let focusBodySyncSeq = 0;
 let noticeSeq = 0;
+
+// 冷启动后台补齐防覆盖版本号：任何用户主动修改/刷新对应领域状态时递增
+let activeRecordingMutationVersion = 0;
+let templatesMutationVersion = 0;
+let writingStylesMutationVersion = 0;
+let asrPresetsMutationVersion = 0;
+
+// 活跃编辑器刷盘钩子注册表（同一 noteId 可同时注册卡片与弹窗编辑器）
+const activeEditorFlushByNote = new Map<string, Set<() => Promise<void>>>();
 
 export function markSelfMutation(windowMs = 650) {
   selfMutationIgnoreUntil = Math.max(selfMutationIgnoreUntil, Date.now() + windowMs);
@@ -599,12 +1041,30 @@ function waitMs(ms: number): Promise<void> {
 
 // 按 noteId 串行化保存队列，根治快速连续输入触发的自版本冲突
 const saveChainByNote = new Map<string, Promise<void>>();
-const pendingDraftByNote = new Map<string, { body: string; title?: string | null }>();
+const pendingDraftByNote = new Map<
+  string,
+  { body: string; title?: string | null; revisionSource?: RevisionSource }
+>();
 const autoOrganizeTimerByNote = new Map<string, ReturnType<typeof setTimeout>>();
 const autoOrganizedSnapByNote = new Map<
   string,
   { title: string; bodyLen: number; head: string; sig: string }
 >();
+
+function setAutoOrganizedSnap(
+  noteId: string,
+  snap: { title: string; bodyLen: number; head: string; sig: string },
+) {
+  if (autoOrganizedSnapByNote.has(noteId)) {
+    autoOrganizedSnapByNote.delete(noteId);
+  }
+  autoOrganizedSnapByNote.set(noteId, snap);
+  while (autoOrganizedSnapByNote.size > MAX_AUTO_ORGANIZED_SNAP_CACHE) {
+    const oldestKey = autoOrganizedSnapByNote.keys().next().value;
+    if (oldestKey === undefined) break;
+    autoOrganizedSnapByNote.delete(oldestKey);
+  }
+}
 const inFlightAiOrganizeIds = new Set<string>();
 const pendingReorganizeIds = new Set<string>();
 
@@ -780,15 +1240,80 @@ function readInitialSidebarWidth(): number {
   return SIDEBAR_DEFAULT_WIDTH;
 }
 
+function cancelAndClearRetranscribeForNotes(
+  get: () => MoteStoreState,
+  set: (
+    partial:
+      | Partial<MoteStoreState>
+      | ((state: MoteStoreState) => Partial<MoteStoreState> | MoteStoreState),
+  ) => void,
+  noteIds: Iterable<string>,
+  recordingId?: string,
+) {
+  const noteIdSet = new Set(noteIds);
+  if (noteIdSet.size === 0) return;
+  const activeMap = get().retranscribingByRecording;
+  const matchedKeys: Array<{ key: string; noteId: string; recId: string }> = [];
+
+  for (const key of Object.keys(activeMap)) {
+    const sepIdx = key.indexOf(":");
+    if (sepIdx <= 0) continue;
+    const nId = key.slice(0, sepIdx);
+    const rId = key.slice(sepIdx + 1);
+    if (!noteIdSet.has(nId)) continue;
+    if (recordingId !== undefined && rId !== recordingId) continue;
+    matchedKeys.push({ key, noteId: nId, recId: rId });
+  }
+
+  if (matchedKeys.length === 0) return;
+
+  for (const item of matchedKeys) {
+    retranscribeProgressBuffers.delete(item.key);
+    void moteApi
+      .cancelRetranscribeNoteRecording({
+        noteId: item.noteId,
+        recordingId: item.recId,
+      })
+      .catch(() => {});
+  }
+
+  set((s) => {
+    const nextRetranscribing = { ...s.retranscribingByRecording };
+    const nextProgress = { ...s.retranscribeProgressByRecording };
+    let changed = false;
+    for (const item of matchedKeys) {
+      if (item.key in nextRetranscribing) {
+        delete nextRetranscribing[item.key];
+        changed = true;
+      }
+      if (item.key in nextProgress) {
+        delete nextProgress[item.key];
+        changed = true;
+      }
+    }
+    if (!changed) return s;
+    return {
+      retranscribingByRecording: nextRetranscribing,
+      retranscribeProgressByRecording: nextProgress,
+    };
+  });
+}
+
 // Vite HMR 时清理残留全局事件监听，防止开发态重复注册
 const viteHot = (
   import.meta as ImportMeta & { hot?: { dispose: (cb: () => void) => void } }
 ).hot;
 if (viteHot) {
   viteHot.dispose(() => {
-    for (const unsub of voiceEventUnsubscribers) unsub();
-    voiceEventUnsubscribers = [];
+    for (const unsub of voiceEventUnsubscribersByName.values()) unsub();
+    voiceEventUnsubscribersByName.clear();
     clearAllAutoOrganizeState();
+    activeEditorFlushByNote.clear();
+    retranscribeProgressBuffers.clear();
+    if (retranscribeFlushTimer) {
+      clearTimeout(retranscribeFlushTimer);
+      retranscribeFlushTimer = null;
+    }
     if (autoUpdateTimer) {
       clearTimeout(autoUpdateTimer);
       autoUpdateTimer = null;
@@ -877,6 +1402,17 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
   quickSearchInitialTopics: null,
   settingsOpen: false,
   settingsInitialTab: "general",
+  navHistory: [
+    {
+      view: { kind: "all" },
+      lens: { ...EMPTY_LENS },
+      settingsOpen: false,
+      settingsTab: "general",
+      focusNoteId: null,
+    },
+  ],
+  navHistoryIndex: 0,
+  historyDrawerNoteId: null,
   organizingNoteId: null,
   auditModalOpen: false,
   auditing: false,
@@ -894,15 +1430,19 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
   asrDownloadingPreset: null,
   asrSmokeTestByPreset: {},
   retranscribingByRecording: {},
+  retranscribeProgressByRecording: {},
+  importingAudioByNote: {},
   audioPermissions: null,
   activeRecording: null,
   recordingLevels: { mic_level: 0, system_level: 0, elapsed_secs: 0 },
   liveSegments: [],
   noteRecordingsByNoteId: {},
   templates: [],
+  writingStyles: [],
+  learnedPreferences: [],
   generatingSummary: null,
   audioSeekTarget: null,
-  focusBodySyncNonce: 0,
+  focusBodySyncEvent: null,
 
   undoToast: null,
   noticeToast: null,
@@ -911,84 +1451,144 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
   updateState: null,
 
   async bootstrap() {
-    // 幂等注册 6 个语音录制 / ASR / 重洗 / 流式纪要安全事件监听（处理异步卸载防泄漏）
-    if (voiceEventUnsubscribers.length === 0) {
-      voiceEventUnsubscribers = [
-        subscribeEvent<AsrDownloadProgress>(
-          "asr-model-download-progress",
-          (payload) => {
-            set({
-              asrDownloadProgress: payload,
-              asrDownloading: payload.stage === "downloading",
-              asrDownloadingPreset:
-                payload.stage === "downloading" ? payload.preset : null,
-            });
-            if (payload.stage === "completed") {
-              void get().refreshAsrPresetsSnapshot();
-              void get().refreshAsrModelStatus();
-            }
-          },
-        ),
-        subscribeEvent<RecordingLevelEvent>("recording-level", (payload) => {
-          const cur = get().activeRecording;
-          if (!cur || cur.recording_id !== payload.recording_id) return;
-          // 仅更新不可变的 recordingLevels（绝不原地 mutate activeRecording，也避免重绘非录制卡片）
-          set({
-            recordingLevels: {
-              mic_level: payload.mic_level,
-              system_level: payload.system_level,
-              elapsed_secs: payload.elapsed_secs,
+    // 幂等按事件名注册语音录制 / ASR / 重洗 / 流式纪要安全事件监听；
+    // 单个监听注册失败时自动从注册表移除，允许后续 bootstrap 重建，绝不锁死全局监听组。
+    const ensureListener = <T,>(
+      eventName: string,
+      handler: (payload: T) => void,
+    ) => {
+      if (voiceEventUnsubscribersByName.has(eventName)) return;
+      const unsub = subscribeEvent<T>(eventName, handler, () => {
+        if (voiceEventUnsubscribersByName.get(eventName) === unsub) {
+          voiceEventUnsubscribersByName.delete(eventName);
+        }
+      });
+      voiceEventUnsubscribersByName.set(eventName, unsub);
+    };
+
+    ensureListener<AsrDownloadProgress>(
+      "asr-model-download-progress",
+      (payload) => {
+        set({
+          asrDownloadProgress: payload,
+          asrDownloading: payload.stage === "downloading",
+          asrDownloadingPreset:
+            payload.stage === "downloading" ? payload.preset : null,
+        });
+        if (payload.stage === "completed") {
+          void get().refreshAsrPresetsSnapshot();
+          void get().refreshAsrModelStatus();
+        }
+      },
+    );
+    ensureListener<RecordingLevelEvent>("recording-level", (payload) => {
+      const cur = get().activeRecording;
+      if (!cur || cur.recording_id !== payload.recording_id) return;
+      // 仅更新不可变的 recordingLevels（绝不原地 mutate activeRecording，也避免重绘非录制卡片）
+      set({
+        recordingLevels: {
+          mic_level: payload.mic_level,
+          system_level: payload.system_level,
+          elapsed_secs: payload.elapsed_secs,
+        },
+      });
+    });
+    ensureListener<ClassificationAuditProgress>(
+      "classification-audit-progress",
+      (payload) => {
+        set({ auditProgress: payload });
+      },
+    );
+    ensureListener<RecordingSegmentEvent>("recording-segment", (payload) => {
+      const cur = get().activeRecording;
+      if (!cur || cur.recording_id !== payload.recording_id) return;
+      set((s) => ({
+        liveSegments: [...s.liveSegments, payload.segment],
+      }));
+    });
+    ensureListener<RetranscribeProgressEvent>(
+      "retranscribe-progress",
+      (payload) => {
+        const key = `${payload.note_id}:${payload.recording_id}`;
+        const curState = get();
+        if (!curState.retranscribingByRecording[key]) return;
+        const curProg = curState.retranscribeProgressByRecording[key];
+        const existing = retranscribeProgressBuffers.get(key);
+        const bufferedSegments = existing ? existing.bufferedSegments : [];
+        if (payload.new_segments.length > 0) {
+          bufferedSegments.push(...payload.new_segments);
+        }
+        retranscribeProgressBuffers.set(key, {
+          preset: payload.preset,
+          processedMs: payload.processed_ms,
+          totalMs: payload.total_ms,
+          percent: payload.percent,
+          totalSegments: payload.total_segments,
+          bufferedSegments,
+        });
+
+        const isInitialEvent =
+          !existing &&
+          (payload.percent === 0 ||
+            !curProg ||
+            (curProg.totalMs === 0 && curProg.processedMs === 0));
+        const isTerminalOrCancelling =
+          payload.percent >= 100 ||
+          (payload.total_ms > 0 && payload.processed_ms >= payload.total_ms) ||
+          Boolean(curProg?.cancelling);
+
+        if (isInitialEvent || isTerminalOrCancelling) {
+          flushRetranscribeProgressBuffers(set);
+        } else if (!retranscribeFlushTimer) {
+          retranscribeFlushTimer = setTimeout(() => {
+            retranscribeFlushTimer = null;
+            flushRetranscribeProgressBuffers(set);
+          }, RETRANSCRIBE_FLUSH_INTERVAL_MS);
+        }
+      },
+    );
+    ensureListener<RecordingErrorEvent>("recording-error", (payload) => {
+      get().showNotice(
+        payload.message || translate("toast.recordingErrorFallback"),
+      );
+    });
+    ensureListener<MeetingSummaryDeltaEvent>(
+      "meeting-summary-delta",
+      (payload) => {
+        set((s) => {
+          const cur = s.generatingSummary;
+          if (
+            !cur ||
+            cur.noteId !== payload.note_id ||
+            cur.recordingId !== payload.recording_id ||
+            payload.done
+          ) {
+            return s;
+          }
+          return {
+            generatingSummary: {
+              ...cur,
+              preview: cur.preview + payload.delta,
             },
-          });
-        }),
-        subscribeEvent<ClassificationAuditProgress>(
-          "classification-audit-progress",
-          (payload) => {
-            set({ auditProgress: payload });
-          },
-        ),
-        subscribeEvent<RecordingSegmentEvent>(
-          "recording-segment",
-          (payload) => {
-            const cur = get().activeRecording;
-            if (!cur || cur.recording_id !== payload.recording_id) return;
-            set((s) => ({
-              liveSegments: [...s.liveSegments, payload.segment],
-            }));
-          },
-        ),
-        subscribeEvent<RecordingErrorEvent>("recording-error", (payload) => {
-          get().showNotice(
-            payload.message || translate("toast.recordingErrorFallback"),
-          );
-        }),
-        subscribeEvent<MeetingSummaryDeltaEvent>(
-          "meeting-summary-delta",
-          (payload) => {
-            set((s) => {
-              const cur = s.generatingSummary;
-              if (
-                !cur ||
-                cur.noteId !== payload.note_id ||
-                cur.recordingId !== payload.recording_id ||
-                payload.done
-              ) {
-                return s;
-              }
-              return {
-                generatingSummary: {
-                  ...cur,
-                  preview: cur.preview + payload.delta,
-                },
-              };
-            });
-          },
-        ),
-        subscribeEvent<UpdateStateDto>("update-state-changed", (payload) => {
-          set({ updateState: payload });
-        }),
-      ];
-    }
+          };
+        });
+      },
+    );
+    ensureListener<UpdateStateDto>("update-state-changed", (payload) => {
+      set({ updateState: payload });
+    });
+    ensureListener<LearnedPreferencesUpdatedEvent>(
+      "learned-preferences-updated",
+      (payload) => {
+        void get().refreshLearnedPreferences();
+        if (payload.newly_synced_hotwords?.length) {
+          void moteApi
+            .getConfig()
+            .then((cfg) => set({ config: cfg }))
+            .catch(() => {});
+        }
+      },
+    );
 
     const epoch = ++streamEpoch;
     set({ loading: true });
@@ -1024,12 +1624,17 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
 
       // 非首屏关键数据延迟并行补齐（最近编辑 / 硬件探测 / 时间轴聚合 / 语音状态 / 模板 / 应用版本与更新状态）
       const recentReqEpoch = ++recentEpoch;
+      const activeRecVer = activeRecordingMutationVersion;
+      const templatesVer = templatesMutationVersion;
+      const writingStylesVer = writingStylesMutationVersion;
+      const asrPresetsVer = asrPresetsMutationVersion;
       void Promise.all([
         moteApi.listTimelineMonths(params).catch(() => null),
         moteApi.getAsrModelStatus().catch(() => null),
         moteApi.getAsrPresetsSnapshot().catch(() => null),
         moteApi.getActiveRecordingState().catch(() => null),
         moteApi.listMeetingTemplates().catch(() => [] as MeetingTemplate[]),
+        moteApi.listWritingStyles().catch(() => [] as WritingStyleItem[]),
         moteApi.listNotes({ limit: RECENT_PAGE_SIZE + 1, offset: 0 }).catch(() => null),
         moteApi.getAppInfo().catch(() => null),
         moteApi.getUpdateState().catch(() => null),
@@ -1040,6 +1645,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
           asrSnapshot,
           activeRec,
           templates,
+          writingStyles,
           recentRows,
           appInfo,
           updateState,
@@ -1053,15 +1659,24 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
                 }
               : {}),
             asrModelStatus: asrStatus,
-            asrPresetsSnapshot: asrSnapshot,
-            activeRecording: activeRec ?? s.activeRecording,
-            recordingLevels: activeRec
+            ...(asrPresetsVer === asrPresetsMutationVersion
+              ? { asrPresetsSnapshot: asrSnapshot }
+              : {}),
+            ...(activeRecVer === activeRecordingMutationVersion
               ? {
-                  ...s.recordingLevels,
-                  elapsed_secs: activeRec.elapsed_secs,
+                  activeRecording: activeRec ?? s.activeRecording,
+                  recordingLevels: activeRec
+                    ? {
+                        ...s.recordingLevels,
+                        elapsed_secs: activeRec.elapsed_secs,
+                      }
+                    : s.recordingLevels,
                 }
-              : s.recordingLevels,
-            templates,
+              : {}),
+            ...(templatesVer === templatesMutationVersion ? { templates } : {}),
+            ...(writingStylesVer === writingStylesMutationVersion
+              ? { writingStyles }
+              : {}),
             ...(appInfo ? { appInfo } : {}),
             ...(updateState ? { updateState } : {}),
           }));
@@ -1384,10 +1999,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
             if (fitsWindow) {
               nextCardsById[id] = fresh;
               ensureMutableOrder();
-              nextOrderIds.push(id);
-              nextOrderIds.sort((aId, bId) =>
-                compareStreamCardsDesc(nextCardsById[aId], nextCardsById[bId]),
-              );
+              insertCardIdSorted(nextOrderIds, nextCardsById, id);
               structuralChange = true;
             }
           }
@@ -1442,18 +2054,28 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
   async setView(view, lensPatch) {
     const epoch = ++streamEpoch;
     if (view.kind === "explorer") {
-      set({
-        view,
-        loading: false,
-        loadingMore: false,
-        loadingNewer: false,
-        settingsOpen: false,
-        editingCardId: null,
-        mergeSourceId: null,
-        trashSelectMode: false,
-        selectedTrashIds: {},
-        selectedTrashCount: 0,
-        lastSelectedTrashId: null,
+      set((s) => {
+        const navPatch = buildNextNavStack(s.navHistory, s.navHistoryIndex, {
+          view,
+          lens: s.lens,
+          settingsOpen: false,
+          settingsTab: s.settingsInitialTab,
+          focusNoteId: null,
+        });
+        return {
+          view,
+          loading: false,
+          loadingMore: false,
+          loadingNewer: false,
+          settingsOpen: false,
+          editingCardId: null,
+          mergeSourceId: null,
+          trashSelectMode: false,
+          selectedTrashIds: {},
+          selectedTrashCount: 0,
+          lastSelectedTrashId: null,
+          ...(navPatch ?? {}),
+        };
       });
       await get().refreshExplorer();
       return;
@@ -1464,19 +2086,29 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
         ? { ...EMPTY_LENS }
         : { ...get().lens, uncategorizedOnly: false };
     const nextLens: StreamLens = lensPatch ? { ...baseLens, ...lensPatch } : baseLens;
-    set({
-      view,
-      lens: nextLens,
-      loading: true,
-      loadingMore: false,
-      loadingNewer: false,
-      settingsOpen: false,
-      editingCardId: null,
-      mergeSourceId: null,
-      trashSelectMode: false,
-      selectedTrashIds: {},
-      selectedTrashCount: 0,
-      lastSelectedTrashId: null,
+    set((s) => {
+      const navPatch = buildNextNavStack(s.navHistory, s.navHistoryIndex, {
+        view,
+        lens: nextLens,
+        settingsOpen: false,
+        settingsTab: s.settingsInitialTab,
+        focusNoteId: null,
+      });
+      return {
+        view,
+        lens: nextLens,
+        loading: true,
+        loadingMore: false,
+        loadingNewer: false,
+        settingsOpen: false,
+        editingCardId: null,
+        mergeSourceId: null,
+        trashSelectMode: false,
+        selectedTrashIds: {},
+        selectedTrashCount: 0,
+        lastSelectedTrashId: null,
+        ...(navPatch ?? {}),
+      };
     });
     const params = buildStreamParams(view, nextLens);
     try {
@@ -1513,12 +2145,22 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     const epoch = ++streamEpoch;
     const nextLens: StreamLens = { ...get().lens, ...patch };
     const { view } = get();
-    set({
-      lens: nextLens,
-      loading: true,
-      loadingMore: false,
-      loadingNewer: false,
-      settingsOpen: false,
+    set((s) => {
+      const navPatch = buildNextNavStack(s.navHistory, s.navHistoryIndex, {
+        view,
+        lens: nextLens,
+        settingsOpen: false,
+        settingsTab: s.settingsInitialTab,
+        focusNoteId: s.focusModalNoteId,
+      });
+      return {
+        lens: nextLens,
+        loading: true,
+        loadingMore: false,
+        loadingNewer: false,
+        settingsOpen: false,
+        ...(navPatch ?? {}),
+      };
     });
     const params = buildStreamParams(view, nextLens);
     try {
@@ -1996,7 +2638,11 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     try {
       markSelfMutation();
       const res = await moteApi.deleteStream(cleaned);
-      set({ config: res.config });
+      set((s) => ({
+        config: res.config,
+        ...(rewriteNavHistoryTopic(s.navHistory, s.navHistoryIndex, cleaned, null) ??
+          {}),
+      }));
       const currentView = get().view;
       const curTopics = getViewTopics(currentView);
       if (currentView.kind === "explorer") {
@@ -2035,7 +2681,10 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     try {
       markSelfMutation();
       const res = await moteApi.renameStream(from, to);
-      set({ config: res.config });
+      set((s) => ({
+        config: res.config,
+        ...(rewriteNavHistoryTopic(s.navHistory, s.navHistoryIndex, from, to) ?? {}),
+      }));
       const currentView = get().view;
       const curTopics = getViewTopics(currentView);
       if (currentView.kind === "explorer") {
@@ -2090,11 +2739,14 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       lockTopics,
     });
 
+    const liveState = get();
+    const liveView = liveState.view;
+    const liveLens = liveState.lens;
     const nextView: SidebarView =
-      currentView.kind === "trash" || currentView.kind === "explorer"
+      opts?.forceAllView || liveView.kind === "trash" || liveView.kind === "explorer"
         ? { kind: "all" }
-        : currentView;
-    const nextLens = isLensActive(get().lens) ? { ...EMPTY_LENS } : get().lens;
+        : liveView;
+    const nextLens = isLensActive(liveLens) ? { ...EMPTY_LENS } : liveLens;
 
     const newCard: StreamCard = {
       note: noteToSummary(created.meta),
@@ -2128,14 +2780,14 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     };
 
     const inPlaceInsert =
-      currentView.kind !== "explorer" &&
-      nextView.kind === currentView.kind &&
-      !isLensActive(get().lens) &&
-      !get().anchoredMode;
+      liveView.kind !== "explorer" &&
+      isSameSidebarView(nextView, liveView) &&
+      !isLensActive(liveLens) &&
+      !liveState.anchoredMode;
     const matchesCurrentView = cardMatchesViewAndSimpleLens(
       newCard,
-      currentView,
-      get().lens,
+      liveView,
+      liveLens,
     );
 
     if (inPlaceInsert && matchesCurrentView) {
@@ -2243,7 +2895,8 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
   },
 
   async selectNote(id, fromTrash = false, opts) {
-    if (get().settingsOpen) {
+    const wasSettingsOpen = get().settingsOpen;
+    if (wasSettingsOpen) {
       set({ settingsOpen: false });
     }
     if (fromTrash) {
@@ -2287,6 +2940,18 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
           curViewTopics[0] === targetView.topic);
 
       if (alreadyInTargetView && Boolean(get().cardsById[id])) {
+        if (wasSettingsOpen) {
+          set((s) => {
+            const navPatch = buildNextNavStack(s.navHistory, s.navHistoryIndex, {
+              view: s.view,
+              lens: s.lens,
+              settingsOpen: false,
+              settingsTab: s.settingsInitialTab,
+              focusNoteId: s.focusModalNoteId,
+            });
+            return navPatch ?? s;
+          });
+        }
         get().touchCard(id);
         get().requestScrollToCard(id);
         pulseCard(set, id);
@@ -2295,18 +2960,28 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
 
       const epoch = ++streamEpoch;
       const targetLens: StreamLens = { ...EMPTY_LENS };
-      set({
-        view: targetView,
-        lens: targetLens,
-        loading: true,
-        loadingMore: false,
-        loadingNewer: false,
-        editingCardId: null,
-        mergeSourceId: null,
-        trashSelectMode: false,
-        selectedTrashIds: {},
-        selectedTrashCount: 0,
-        lastSelectedTrashId: null,
+      set((s) => {
+        const navPatch = buildNextNavStack(s.navHistory, s.navHistoryIndex, {
+          view: targetView,
+          lens: targetLens,
+          settingsOpen: false,
+          settingsTab: s.settingsInitialTab,
+          focusNoteId: null,
+        });
+        return {
+          view: targetView,
+          lens: targetLens,
+          loading: true,
+          loadingMore: false,
+          loadingNewer: false,
+          editingCardId: null,
+          mergeSourceId: null,
+          trashSelectMode: false,
+          selectedTrashIds: {},
+          selectedTrashCount: 0,
+          lastSelectedTrashId: null,
+          ...(navPatch ?? {}),
+        };
       });
 
       let found = false;
@@ -2459,29 +3134,50 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
           const { cardsById, streamOrderIds } = normalizeStreamItems(chosenPage.items);
           const nextHasNewer = Boolean(chosenPage.has_newer);
           const firstItem = chosenPage.items[0];
-          set((s) => ({
-            view: targetView,
-            lens: targetLens,
-            cardsById,
-            streamOrderIds,
-            hasMore: chosenPage.has_more,
-            nextCursorCreatedAt: chosenPage.next_cursor_created_at ?? null,
-            nextCursorId: chosenPage.next_cursor_id ?? null,
-            hasNewer: nextHasNewer,
-            prevCursorCreatedAt:
-              chosenPage.prev_cursor_created_at ??
-              (nextHasNewer && firstItem ? firstItem.note.created_at : null),
-            prevCursorId:
-              chosenPage.prev_cursor_id ??
-              (nextHasNewer && firstItem ? firstItem.note.id : null),
-            anchoredMode: nextHasNewer,
-            totalMatched: chosenPage.total_matched,
-            timelineMonths: months ?? s.timelineMonths,
-          }));
+          set((s) => {
+            const navPatch = buildNextNavStack(s.navHistory, s.navHistoryIndex, {
+              view: targetView,
+              lens: targetLens,
+              settingsOpen: false,
+              settingsTab: s.settingsInitialTab,
+              focusNoteId: null,
+            });
+            return {
+              view: targetView,
+              lens: targetLens,
+              cardsById,
+              streamOrderIds,
+              hasMore: chosenPage.has_more,
+              nextCursorCreatedAt: chosenPage.next_cursor_created_at ?? null,
+              nextCursorId: chosenPage.next_cursor_id ?? null,
+              hasNewer: nextHasNewer,
+              prevCursorCreatedAt:
+                chosenPage.prev_cursor_created_at ??
+                (nextHasNewer && firstItem ? firstItem.note.created_at : null),
+              prevCursorId:
+                chosenPage.prev_cursor_id ??
+                (nextHasNewer && firstItem ? firstItem.note.id : null),
+              anchoredMode: nextHasNewer,
+              totalMatched: chosenPage.total_matched,
+              timelineMonths: months ?? s.timelineMonths,
+              ...(navPatch ?? {}),
+            };
+          });
         } catch {
           // 锚点拉取失败时降级到全屏直开
         }
       }
+    } else if (wasSettingsOpen) {
+      set((s) => {
+        const navPatch = buildNextNavStack(s.navHistory, s.navHistoryIndex, {
+          view: s.view,
+          lens: s.lens,
+          settingsOpen: false,
+          settingsTab: s.settingsInitialTab,
+          focusNoteId: s.focusModalNoteId,
+        });
+        return navPatch ?? s;
+      });
     }
 
     get().touchCard(id);
@@ -2498,6 +3194,45 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     set({ editingCardId: id });
     if (id) {
       get().touchCard(id);
+    }
+  },
+
+  registerActiveEditorFlush(noteId, flushFn) {
+    let setForNote = activeEditorFlushByNote.get(noteId);
+    if (!setForNote) {
+      setForNote = new Set();
+      activeEditorFlushByNote.set(noteId, setForNote);
+    }
+    setForNote.add(flushFn);
+    return () => {
+      const cur = activeEditorFlushByNote.get(noteId);
+      if (!cur) return;
+      cur.delete(flushFn);
+      if (cur.size === 0) {
+        activeEditorFlushByNote.delete(noteId);
+      }
+    };
+  },
+
+  async flushActiveEditorForNote(noteId) {
+    const setForNote = activeEditorFlushByNote.get(noteId);
+    if (setForNote && setForNote.size > 0) {
+      const fns = Array.from(setForNote);
+      for (const fn of fns) {
+        try {
+          await fn();
+        } catch {
+          // 单个编辑器刷盘失败不阻断其余钩子与后续流程
+        }
+      }
+    }
+    const pendingSave = saveChainByNote.get(noteId);
+    if (pendingSave) {
+      try {
+        await pendingSave;
+      } catch {
+        // 忽略飞行保存异常
+      }
     }
   },
 
@@ -2531,12 +3266,23 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
         path: "",
       };
       openedOptimistically = true;
-      set({
-        focusModalNoteId: id,
-        focusModalNote: optimisticNote,
-        focusModalDraft: null,
-        focusModalSessionKey: id,
-        editingCardId: null,
+      set((s) => {
+        const navPatch = buildNextNavStack(s.navHistory, s.navHistoryIndex, {
+          view: s.view,
+          lens: s.lens,
+          settingsOpen: false,
+          settingsTab: s.settingsInitialTab,
+          focusNoteId: id,
+        });
+        return {
+          focusModalNoteId: id,
+          focusModalNote: optimisticNote,
+          focusModalDraft: null,
+          focusModalSessionKey: id,
+          editingCardId: null,
+          settingsOpen: false,
+          ...(navPatch ?? {}),
+        };
       });
       if (!isTrash) {
         get().touchCard(id);
@@ -2547,7 +3293,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       const note = isTrash
         ? await moteApi.getTrashedNote(id)
         : await moteApi.getNote(id);
-      if (epoch !== focusModalEpoch) return;
+      if (epoch !== focusModalEpoch) return false;
       set((s) => {
         if (openedOptimistically && s.focusModalNoteId !== id) return s;
         const currentFocus = s.focusModalNote?.meta.id === id ? s.focusModalNote : null;
@@ -2568,28 +3314,51 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
               }
             : note;
 
+        const navPatch = buildNextNavStack(s.navHistory, s.navHistoryIndex, {
+          view: s.view,
+          lens: s.lens,
+          settingsOpen: false,
+          settingsTab: s.settingsInitialTab,
+          focusNoteId: id,
+        });
         return {
           focusModalNoteId: id,
           focusModalNote: nextFocusNote,
+          ...(navPatch ?? {}),
           focusModalDraft: null,
           focusModalSessionKey: id,
           editingCardId: null,
-          noteRecordingsByNoteId: {
-            ...s.noteRecordingsByNoteId,
-            [id]: note.meta.recordings ?? [],
-          },
+          settingsOpen: false,
+          noteRecordingsByNoteId: upsertLruRecord(
+            s.noteRecordingsByNoteId,
+            id,
+            note.meta.recordings ?? [],
+            MAX_RECORDINGS_CACHE,
+          ),
         };
       });
       if (!openedOptimistically && !isTrash) {
         get().touchCard(id);
       }
+      return true;
     } catch (err) {
-      if (epoch !== focusModalEpoch) return;
-      if (!openedOptimistically) {
-        get().showNotice(
-          err instanceof Error ? err.message : translate("toast.openNoteFailed"),
+      if (epoch !== focusModalEpoch) return false;
+      if (openedOptimistically) {
+        set((s) =>
+          s.focusModalNoteId === id
+            ? {
+                focusModalNoteId: null,
+                focusModalNote: null,
+                focusModalDraft: null,
+                focusModalSessionKey: null,
+              }
+            : s,
         );
       }
+      get().showNotice(
+        err instanceof Error ? err.message : translate("toast.openNoteFailed"),
+      );
+      return false;
     }
   },
 
@@ -2626,48 +3395,203 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
 
   closeFocusModal() {
     focusModalEpoch += 1;
-    set({
-      focusModalNoteId: null,
-      focusModalNote: null,
-      focusModalDraft: null,
-      focusModalSessionKey: null,
+    set((s) => {
+      const navPatch = buildNextNavStack(s.navHistory, s.navHistoryIndex, {
+        view: s.view,
+        lens: s.lens,
+        settingsOpen: s.settingsOpen,
+        settingsTab: s.settingsInitialTab,
+        focusNoteId: null,
+      });
+      return {
+        focusModalNoteId: null,
+        focusModalNote: null,
+        focusModalDraft: null,
+        focusModalSessionKey: null,
+        ...(navPatch ?? {}),
+      };
     });
   },
 
+  async goBack() {
+    const s = get();
+    if (s.navHistoryIndex <= 0) return;
+    const nextIdx = s.navHistoryIndex - 1;
+    const target = s.navHistory[nextIdx];
+    if (!target) return;
+
+    const myEpoch = ++navApplyEpoch;
+    navApplyDepth += 1;
+    try {
+      set({ navHistoryIndex: nextIdx });
+      const cur = get();
+      if (!target.focusNoteId && (cur.focusModalNoteId || cur.focusModalDraft)) {
+        focusModalEpoch += 1;
+        set({
+          focusModalNoteId: null,
+          focusModalNote: null,
+          focusModalDraft: null,
+          focusModalSessionKey: null,
+        });
+      }
+      if (target.settingsOpen) {
+        set({ settingsOpen: true, settingsInitialTab: target.settingsTab });
+        return;
+      }
+      if (cur.settingsOpen) {
+        set({ settingsOpen: false });
+      }
+      if (
+        !isSameSidebarView(cur.view, target.view) ||
+        !isSameStreamLens(cur.lens, target.lens)
+      ) {
+        await get().setView(target.view, target.lens);
+        if (myEpoch !== navApplyEpoch) return;
+      }
+      if (target.focusNoteId) {
+        const opened = await get().openFocusModal(target.focusNoteId);
+        if (myEpoch !== navApplyEpoch) return;
+        if (!opened) {
+          focusModalEpoch += 1;
+          set((st) => {
+            const pruned = pruneNavHistoryForDeletedNotes(
+              st.navHistory,
+              st.navHistoryIndex,
+              [target.focusNoteId!],
+            );
+            return {
+              focusModalNoteId: null,
+              focusModalNote: null,
+              focusModalDraft: null,
+              focusModalSessionKey: null,
+              ...(pruned ?? {}),
+            };
+          });
+        }
+      }
+    } finally {
+      navApplyDepth = Math.max(0, navApplyDepth - 1);
+    }
+  },
+
+  async goForward() {
+    const s = get();
+    if (s.navHistoryIndex >= s.navHistory.length - 1) return;
+    const nextIdx = s.navHistoryIndex + 1;
+    const target = s.navHistory[nextIdx];
+    if (!target) return;
+
+    const myEpoch = ++navApplyEpoch;
+    navApplyDepth += 1;
+    try {
+      set({ navHistoryIndex: nextIdx });
+      const cur = get();
+      if (!target.focusNoteId && (cur.focusModalNoteId || cur.focusModalDraft)) {
+        focusModalEpoch += 1;
+        set({
+          focusModalNoteId: null,
+          focusModalNote: null,
+          focusModalDraft: null,
+          focusModalSessionKey: null,
+        });
+      }
+      if (target.settingsOpen) {
+        set({ settingsOpen: true, settingsInitialTab: target.settingsTab });
+        return;
+      }
+      if (cur.settingsOpen) {
+        set({ settingsOpen: false });
+      }
+      if (
+        !isSameSidebarView(cur.view, target.view) ||
+        !isSameStreamLens(cur.lens, target.lens)
+      ) {
+        await get().setView(target.view, target.lens);
+        if (myEpoch !== navApplyEpoch) return;
+      }
+      if (target.focusNoteId) {
+        const opened = await get().openFocusModal(target.focusNoteId);
+        if (myEpoch !== navApplyEpoch) return;
+        if (!opened) {
+          focusModalEpoch += 1;
+          set((st) => {
+            const pruned = pruneNavHistoryForDeletedNotes(
+              st.navHistory,
+              st.navHistoryIndex,
+              [target.focusNoteId!],
+            );
+            return {
+              focusModalNoteId: null,
+              focusModalNote: null,
+              focusModalDraft: null,
+              focusModalSessionKey: null,
+              ...(pruned ?? {}),
+            };
+          });
+        }
+      }
+    } finally {
+      navApplyDepth = Math.max(0, navApplyDepth - 1);
+    }
+  },
+
   toggleCardExpanded(id) {
-    set((s) => ({
-      expandedCardIds: {
-        ...s.expandedCardIds,
-        [id]: !s.expandedCardIds[id],
-      },
-    }));
+    set((s) => {
+      if (s.expandedCardIds[id]) {
+        const next = { ...s.expandedCardIds };
+        delete next[id];
+        return { expandedCardIds: next };
+      }
+      return {
+        expandedCardIds: upsertLruRecord(
+          s.expandedCardIds,
+          id,
+          true,
+          MAX_EXPANDED_CARDS_CACHE,
+        ),
+      };
+    });
   },
 
   async toggleCardRelated(id) {
     const isOpen = Boolean(get().openRelatedIds[id]);
     if (isOpen) {
-      set((s) => ({
-        openRelatedIds: { ...s.openRelatedIds, [id]: false },
-      }));
+      set((s) => {
+        const next = { ...s.openRelatedIds };
+        delete next[id];
+        return { openRelatedIds: next };
+      });
       return;
     }
     set((s) => ({
-      openRelatedIds: { ...s.openRelatedIds, [id]: true },
+      openRelatedIds: upsertLruRecord(
+        s.openRelatedIds,
+        id,
+        true,
+        MAX_OPEN_RELATED_CACHE,
+      ),
     }));
     try {
       const related = await moteApi.relatedNotes(id, 20);
       set((s) => ({
-        relatedByNoteId: { ...s.relatedByNoteId, [id]: related },
+        relatedByNoteId: upsertLruRecord(
+          s.relatedByNoteId,
+          id,
+          related,
+          MAX_RELATED_CACHE,
+        ),
       }));
     } catch {
       set((s) =>
         s.relatedByNoteId[id]
           ? s
           : {
-              relatedByNoteId: {
-                ...s.relatedByNoteId,
-                [id]: { items: [], total: 0, has_more: false },
-              },
+              relatedByNoteId: upsertLruRecord(
+                s.relatedByNoteId,
+                id,
+                { items: [], total: 0, has_more: false },
+                MAX_RELATED_CACHE,
+              ),
             },
       );
     }
@@ -2707,7 +3631,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     el?.scrollTo({ top: 0, behavior: "smooth" });
   },
 
-  async saveCardContent(id, body, title) {
+  async saveCardContent(id, body, title, opts) {
     // 按目标笔记本身是否在回收站判定，而非当前全局 view（防止刚编辑活跃卡就切回收站时卸载刷盘被吞）
     const existingCard = get().cardsById[id];
     const existingFocus =
@@ -2720,6 +3644,8 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     pendingDraftByNote.set(id, {
       body,
       title: title !== undefined ? title : prevDraft?.title,
+      // 普通编辑覆盖旧未发草稿时绝不继承前一次 delete_notes / delete_generated 等破坏性来源
+      revisionSource: opts?.revisionSource,
     });
 
     const run = async () => {
@@ -2735,15 +3661,9 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       }
       const expectedVersion =
         focusNote?.meta.version ?? card?.note.version ?? null;
+      const baselineBody = focusNote?.body ?? card?.body ?? null;
 
-      try {
-        markSelfMutation();
-        const updated = await moteApi.updateNoteContent({
-          id,
-          body: draft.body,
-          title: draft.title ?? null,
-          expectedVersion,
-        });
+      const applySavedNote = (updated: Note) => {
         const summary = noteToSummary(updated.meta);
 
         // 归一化原地更新单卡，不重建 streamOrderIds 引用
@@ -2810,11 +3730,61 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
           // 笔记被删短到 <12 字或关闭自动整理时，立刻取消此前挂起的定时器防误触发
           clearAutoOrganizeTimerForNote(id);
         }
+      };
+
+      try {
+        markSelfMutation();
+        const updated = await moteApi.updateNoteContent({
+          id,
+          body: draft.body,
+          title: draft.title ?? null,
+          expectedVersion,
+          revisionSource: draft.revisionSource ?? null,
+        });
+        applySavedNote(updated);
       } catch (err) {
         const msg =
-          err instanceof Error ? err.message : translate("toast.saveConflict");
-        get().showNotice(msg);
-        void get().refreshAll(true);
+          err instanceof Error
+            ? err.message
+            : typeof err === "string"
+              ? err
+              : translate("toast.saveConflict");
+        const isVersionConflict = /version conflict|版本冲突/i.test(msg);
+        if (isVersionConflict) {
+          const latest = await moteApi.getNote(id).catch(() => null);
+          const normLatestBody = latest?.body.replace(/\r\n/g, "\n") ?? null;
+          const normBaselineBody =
+            baselineBody !== null ? baselineBody.replace(/\r\n/g, "\n") : null;
+          if (
+            latest &&
+            !latest.meta.deleted_at &&
+            normBaselineBody !== null &&
+            normLatestBody === normBaselineBody
+          ) {
+            try {
+              markSelfMutation();
+              const retried = await moteApi.updateNoteContent({
+                id,
+                body: draft.body,
+                title: draft.title ?? null,
+                expectedVersion: latest.meta.version,
+                revisionSource: draft.revisionSource ?? null,
+              });
+              applySavedNote(retried);
+            } catch (retryErr) {
+              const retryMsg =
+                retryErr instanceof Error
+                  ? retryErr.message
+                  : translate("toast.saveConflict");
+              get().showNotice(retryMsg);
+            }
+          } else {
+            // 磁盘正文确实已变化：仅保留冲突提示，绝不无脑 refreshAll(true) 直接丢稿
+            get().showNotice(msg);
+          }
+        } else {
+          get().showNotice(msg);
+        }
       }
 
       if (pendingDraftByNote.has(id)) {
@@ -2975,7 +3945,10 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
         }
         return {
           mergingSourceIds: nextMerging,
-          noteRecordingsByNoteId: nextRecMap,
+          noteRecordingsByNoteId: trimLruRecord(nextRecMap, MAX_RECORDINGS_CACHE),
+          relatedByNoteId: pruneRecordKeys(s.relatedByNoteId, [sourceId]),
+          expandedCardIds: pruneRecordKeys(s.expandedCardIds, [sourceId]),
+          openRelatedIds: pruneRecordKeys(s.openRelatedIds, [sourceId]),
           cardsById: nextById,
           streamOrderIds: s.streamOrderIds.filter((id) => id !== sourceId),
           recentNotes: upsertRecentList(
@@ -2992,8 +3965,15 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
             s.focusModalNoteId === sourceId ? null : s.focusModalNoteId,
           focusModalSessionKey:
             s.focusModalNoteId === sourceId ? null : s.focusModalSessionKey,
+          historyDrawerNoteId:
+            s.historyDrawerNoteId === sourceId ? null : s.historyDrawerNoteId,
           trashCount: s.trashCount + 1,
           totalMatched: Math.max(0, s.totalMatched - 1),
+          ...(pruneNavHistoryForDeletedNotes(
+            s.navHistory,
+            s.navHistoryIndex,
+            [sourceId],
+          ) ?? {}),
         };
       });
       pulseCard(set, targetId);
@@ -3058,7 +4038,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
           };
         }
         return {
-          noteRecordingsByNoteId: nextRecMap,
+          noteRecordingsByNoteId: trimLruRecord(nextRecMap, MAX_RECORDINGS_CACHE),
           cardsById: nextById,
           streamOrderIds: [
             second.meta.id,
@@ -3149,11 +4129,11 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       if (bodyEditedDuringFlight) {
         // 飞行期间用户改写/扩写了正文：不拿新正文覆盖旧 snap，标记稍后用最新内容补跑一次
         if (requestSnap) {
-          autoOrganizedSnapByNote.set(noteId, requestSnap);
+          setAutoOrganizedSnap(noteId, requestSnap);
         }
         shouldRequeueAfter = true;
       } else {
-        autoOrganizedSnapByNote.set(noteId, returnedSnap);
+        setAutoOrganizedSnap(noteId, returnedSnap);
       }
 
       const summary = noteToSummary(updated.meta);
@@ -3435,6 +4415,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     try {
       markSelfMutation();
       clearAutoOrganizeStateForNote(id);
+      cancelAndClearRetranscribeForNotes(get, set, [id]);
       await moteApi.trashNote(id);
       audioPlayer.stopIfNote(id);
       set((s) => {
@@ -3444,12 +4425,18 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
           cardsById: nextById,
           streamOrderIds: s.streamOrderIds.filter((x) => x !== id),
           recentNotes: removeRecentList(s.recentNotes, [id]),
+          relatedByNoteId: pruneRecordKeys(s.relatedByNoteId, [id]),
+          noteRecordingsByNoteId: pruneRecordKeys(s.noteRecordingsByNoteId, [id]),
+          expandedCardIds: pruneRecordKeys(s.expandedCardIds, [id]),
+          openRelatedIds: pruneRecordKeys(s.openRelatedIds, [id]),
           trashCount: s.trashCount + 1,
           totalMatched: Math.max(0, s.totalMatched - 1),
           editingCardId: s.editingCardId === id ? null : s.editingCardId,
           focusModalNoteId: s.focusModalNoteId === id ? null : s.focusModalNoteId,
           focusModalNote: s.focusModalNote?.meta.id === id ? null : s.focusModalNote,
           focusModalSessionKey: s.focusModalNoteId === id ? null : s.focusModalSessionKey,
+          historyDrawerNoteId:
+            s.historyDrawerNoteId === id ? null : s.historyDrawerNoteId,
           generatingSummary:
             s.generatingSummary?.noteId === id ? null : s.generatingSummary,
           undoToast: { noteId: id, title },
@@ -3514,6 +4501,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     try {
       markSelfMutation();
       clearAutoOrganizeStateForNote(id);
+      cancelAndClearRetranscribeForNotes(get, set, [id]);
       await moteApi.purgeNote(id);
       audioPlayer.stopIfNote(id);
       set((s) => {
@@ -3527,6 +4515,10 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
           cardsById: nextById,
           streamOrderIds: s.streamOrderIds.filter((x) => x !== id),
           recentNotes: removeRecentList(s.recentNotes, [id]),
+          relatedByNoteId: pruneRecordKeys(s.relatedByNoteId, [id]),
+          noteRecordingsByNoteId: pruneRecordKeys(s.noteRecordingsByNoteId, [id]),
+          expandedCardIds: pruneRecordKeys(s.expandedCardIds, [id]),
+          openRelatedIds: pruneRecordKeys(s.openRelatedIds, [id]),
           trashCount: Math.max(0, s.trashCount - 1),
           totalMatched: existed ? Math.max(0, s.totalMatched - 1) : s.totalMatched,
           selectedTrashIds: nextSelected,
@@ -3536,8 +4528,12 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
           focusModalNoteId: s.focusModalNoteId === id ? null : s.focusModalNoteId,
           focusModalNote: s.focusModalNote?.meta.id === id ? null : s.focusModalNote,
           focusModalSessionKey: s.focusModalNoteId === id ? null : s.focusModalSessionKey,
+          historyDrawerNoteId:
+            s.historyDrawerNoteId === id ? null : s.historyDrawerNoteId,
           generatingSummary:
             s.generatingSummary?.noteId === id ? null : s.generatingSummary,
+          ...(pruneNavHistoryForDeletedNotes(s.navHistory, s.navHistoryIndex, [id]) ??
+            {}),
         };
       });
       get().showNotice(translate("toast.purged"));
@@ -3685,6 +4681,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     }
     try {
       markSelfMutation();
+      cancelAndClearRetranscribeForNotes(get, set, ids);
       const count = await moteApi.purgeNotesBatch(ids);
       const idSet = new Set(ids);
       for (const id of ids) {
@@ -3704,6 +4701,10 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
           cardsById: nextById,
           streamOrderIds: s.streamOrderIds.filter((id) => !idSet.has(id)),
           recentNotes: removeRecentList(s.recentNotes, ids),
+          relatedByNoteId: pruneRecordKeys(s.relatedByNoteId, ids),
+          noteRecordingsByNoteId: pruneRecordKeys(s.noteRecordingsByNoteId, ids),
+          expandedCardIds: pruneRecordKeys(s.expandedCardIds, ids),
+          openRelatedIds: pruneRecordKeys(s.openRelatedIds, ids),
           trashCount: Math.max(0, s.trashCount - count),
           totalMatched: Math.max(0, s.totalMatched - Math.max(removedVisible, count)),
           trashSelectMode: false,
@@ -3720,10 +4721,16 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
             s.focusModalNoteId && idSet.has(s.focusModalNoteId)
               ? null
               : s.focusModalSessionKey,
+          historyDrawerNoteId:
+            s.historyDrawerNoteId && idSet.has(s.historyDrawerNoteId)
+              ? null
+              : s.historyDrawerNoteId,
           generatingSummary:
             s.generatingSummary && idSet.has(s.generatingSummary.noteId)
               ? null
               : s.generatingSummary,
+          ...(pruneNavHistoryForDeletedNotes(s.navHistory, s.navHistoryIndex, ids) ??
+            {}),
         };
       });
       get().showNotice(translate("toast.purgedBatch", { count }));
@@ -3741,33 +4748,66 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     }
     try {
       markSelfMutation();
+      const trashIdsInView =
+        get().view.kind === "trash" ? Object.keys(get().cardsById) : [];
+      if (trashIdsInView.length > 0) {
+        cancelAndClearRetranscribeForNotes(get, set, trashIdsInView);
+      }
       const count = await moteApi.emptyTrash();
-      set((s) => ({
-        ...(s.view.kind === "trash"
-          ? {
-              cardsById: {},
-              streamOrderIds: [],
-              hasMore: false,
-              nextCursorCreatedAt: null,
-              nextCursorId: null,
-              hasNewer: false,
-              prevCursorCreatedAt: null,
-              prevCursorId: null,
-              anchoredMode: false,
-              totalMatched: 0,
-              timelineMonths: [],
-              focusModalNoteId: null,
-              focusModalNote: null,
-              focusModalDraft: null,
-              focusModalSessionKey: null,
-            }
-          : {}),
-        trashCount: 0,
-        trashSelectMode: false,
-        selectedTrashIds: {},
-        selectedTrashCount: 0,
-        lastSelectedTrashId: null,
-      }));
+      for (const id of trashIdsInView) {
+        clearAutoOrganizeStateForNote(id);
+        audioPlayer.stopIfNote(id);
+      }
+      const trashIdSet = new Set(trashIdsInView);
+      set((s) => {
+        const navPatch = pruneNavHistoryByPredicate(
+          s.navHistory,
+          s.navHistoryIndex,
+          (entry) =>
+            Boolean(
+              entry.focusNoteId &&
+                (entry.view.kind === "trash" || trashIdSet.has(entry.focusNoteId)),
+            ),
+        );
+        return {
+          ...(s.view.kind === "trash"
+            ? {
+                cardsById: {},
+                streamOrderIds: [],
+                hasMore: false,
+                nextCursorCreatedAt: null,
+                nextCursorId: null,
+                hasNewer: false,
+                prevCursorCreatedAt: null,
+                prevCursorId: null,
+                anchoredMode: false,
+                totalMatched: 0,
+                timelineMonths: [],
+                focusModalNoteId: null,
+                focusModalNote: null,
+                focusModalDraft: null,
+                focusModalSessionKey: null,
+                historyDrawerNoteId:
+                  s.historyDrawerNoteId && trashIdSet.has(s.historyDrawerNoteId)
+                    ? null
+                    : s.historyDrawerNoteId,
+              }
+            : {}),
+          relatedByNoteId: pruneRecordKeys(s.relatedByNoteId, trashIdsInView),
+          noteRecordingsByNoteId: pruneRecordKeys(
+            s.noteRecordingsByNoteId,
+            trashIdsInView,
+          ),
+          expandedCardIds: pruneRecordKeys(s.expandedCardIds, trashIdsInView),
+          openRelatedIds: pruneRecordKeys(s.openRelatedIds, trashIdsInView),
+          trashCount: 0,
+          trashSelectMode: false,
+          selectedTrashIds: {},
+          selectedTrashCount: 0,
+          lastSelectedTrashId: null,
+          ...(navPatch ?? {}),
+        };
+      });
       get().showNotice(
         count > 0 ? translate("toast.emptiedTrash", { count }) : translate("toast.trashAlreadyEmpty"),
       );
@@ -3814,15 +4854,109 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
   },
 
   openSettings(tab = "general") {
-    set({ settingsOpen: true, settingsInitialTab: tab });
+    set((s) => {
+      const navPatch = buildNextNavStack(s.navHistory, s.navHistoryIndex, {
+        view: s.view,
+        lens: s.lens,
+        settingsOpen: true,
+        settingsTab: tab,
+        focusNoteId: null,
+      });
+      return {
+        settingsOpen: true,
+        settingsInitialTab: tab,
+        ...(navPatch ?? {}),
+      };
+    });
   },
 
   setSettingsTab(tab) {
-    set({ settingsOpen: true, settingsInitialTab: tab });
+    set((s) => {
+      const navPatch = buildNextNavStack(s.navHistory, s.navHistoryIndex, {
+        view: s.view,
+        lens: s.lens,
+        settingsOpen: true,
+        settingsTab: tab,
+        focusNoteId: null,
+      });
+      return {
+        settingsOpen: true,
+        settingsInitialTab: tab,
+        ...(navPatch ?? {}),
+      };
+    });
   },
 
   closeSettings() {
-    set({ settingsOpen: false });
+    set((s) => {
+      const navPatch = buildNextNavStack(s.navHistory, s.navHistoryIndex, {
+        view: s.view,
+        lens: s.lens,
+        settingsOpen: false,
+        settingsTab: s.settingsInitialTab,
+        focusNoteId: s.focusModalNoteId,
+      });
+      return {
+        settingsOpen: false,
+        ...(navPatch ?? {}),
+      };
+    });
+  },
+
+  openHistoryDrawer(noteId) {
+    set({ historyDrawerNoteId: noteId });
+  },
+
+  closeHistoryDrawer() {
+    set({ historyDrawerNoteId: null });
+  },
+
+  async restoreNoteRevision(noteId, revisionId, restoreTarget = "after") {
+    try {
+      // 丢弃该笔记尚未发出的旧草稿并排空飞行中的旧保存，防止恢复历史版本后被旧保存覆写
+      pendingDraftByNote.delete(noteId);
+      await (saveChainByNote.get(noteId) ?? Promise.resolve()).catch(() => {});
+      pendingDraftByNote.delete(noteId);
+
+      markSelfMutation(1500);
+      const updated = await moteApi.restoreNoteRevision({
+        noteId,
+        revisionId,
+        restoreTarget,
+      });
+      const summary = noteToSummary(updated.meta);
+      const nextNonce = ++focusBodySyncSeq;
+      set((s) => {
+        const prev = s.cardsById[noteId];
+        return {
+          cardsById: prev
+            ? {
+                ...s.cardsById,
+                [noteId]: {
+                  ...prev,
+                  note: summary,
+                  body: updated.body,
+                  last_touched_at: updated.meta.updated_at,
+                  patina_level: 0,
+                },
+              }
+            : s.cardsById,
+          focusModalNote:
+            s.focusModalNote?.meta.id === noteId ? updated : s.focusModalNote,
+          focusBodySyncEvent: {
+            noteId,
+            nonce: nextNonce,
+            source: "restore",
+          },
+          recentNotes: upsertRecentList(s.recentNotes, summary),
+        };
+      });
+      get().showNotice(translate("history.restoredToast"));
+      return updated;
+    } catch (err) {
+      get().showNotice(err instanceof Error ? err.message : String(err));
+      return null;
+    }
   },
 
   async saveConfig(next) {
@@ -3956,6 +5090,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
   async refreshAsrPresetsSnapshot() {
     try {
       const snapshot = await moteApi.getAsrPresetsSnapshot();
+      asrPresetsMutationVersion += 1;
       set((s) => ({
         asrPresetsSnapshot: snapshot,
         activeRecording: s.activeRecording
@@ -4008,6 +5143,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
         preset,
         force: opts?.force ?? false,
       });
+      asrPresetsMutationVersion += 1;
       set((s) => ({
         asrPresetsSnapshot: res.snapshot,
         asrDownloading: false,
@@ -4061,6 +5197,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     if (get().asrDownloading) return null;
     try {
       const snapshot = await moteApi.deleteAsrPreset(preset);
+      asrPresetsMutationVersion += 1;
       set((s) => {
         const nextSmoke = { ...s.asrSmokeTestByPreset };
         delete nextSmoke[preset];
@@ -4144,6 +5281,18 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
         ...s.retranscribingByRecording,
         [key]: targetPreset,
       },
+      retranscribeProgressByRecording: {
+        ...s.retranscribeProgressByRecording,
+        [key]: {
+          preset: targetPreset,
+          processedMs: 0,
+          totalMs: 0,
+          percent: 0,
+          totalSegments: 0,
+          liveSegments: [],
+          cancelling: false,
+        },
+      },
     }));
     try {
       markSelfMutation(1500);
@@ -4152,18 +5301,38 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
         recordingId,
         presetOverride: presetOverride ?? null,
       });
+      retranscribeProgressBuffers.delete(key);
+      const stillTracked = Boolean(get().retranscribingByRecording[key]);
       set((s) => {
         const next = { ...s.retranscribingByRecording };
         delete next[key];
-        return { retranscribingByRecording: next };
+        const nextProg = { ...s.retranscribeProgressByRecording };
+        delete nextProg[key];
+        return {
+          retranscribingByRecording: next,
+          retranscribeProgressByRecording: nextProg,
+        };
       });
+      if (!stillTracked) {
+        return null;
+      }
+      const curFocusMeta =
+        get().focusModalNote?.meta.id === noteId ? get().focusModalNote?.meta : null;
+      const curCardMeta = get().cardsById[noteId]?.note ?? null;
+      const curNoteMeta = curFocusMeta ?? curCardMeta;
+      const cachedRecs =
+        get().noteRecordingsByNoteId[noteId] ?? curFocusMeta?.recordings;
+      const recordingStillExists = cachedRecs
+        ? cachedRecs.some((r) => r.id === recordingId)
+        : Boolean(curNoteMeta && !curNoteMeta.deleted_at);
+      if (curNoteMeta?.deleted_at || !recordingStillExists) {
+        return null;
+      }
+
       get().showNotice(translate("voice.retranscribedDone"));
       const cfgNow = get().config;
       const autoOrg = cfgNow?.auto_organize_enabled ?? true;
       const hasLlmNow = hasLlmConfigured(cfgNow);
-      const curNoteMeta =
-        (get().focusModalNote?.meta.id === noteId ? get().focusModalNote?.meta : null) ??
-        get().cardsById[noteId]?.note;
       const canLocalOrganize =
         !curNoteMeta ||
         (!curNoteMeta.topics_locked &&
@@ -4174,10 +5343,16 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       }
       return res;
     } catch (err) {
+      retranscribeProgressBuffers.delete(key);
       set((s) => {
         const next = { ...s.retranscribingByRecording };
         delete next[key];
-        return { retranscribingByRecording: next };
+        const nextProg = { ...s.retranscribeProgressByRecording };
+        delete nextProg[key];
+        return {
+          retranscribingByRecording: next,
+          retranscribeProgressByRecording: nextProg,
+        };
       });
       const msg =
         err instanceof Error
@@ -4185,22 +5360,116 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
           : typeof err === "string"
             ? err
             : translate("toast.retranscribeFailed");
-      get().showNotice(msg);
+      if (msg.includes("TRANSCRIBE_CANCELLED")) {
+        get().showNotice(translate("voice.retranscribeCancelled"));
+      } else {
+        get().showNotice(msg);
+      }
       return null;
+    }
+  },
+
+  async cancelRetranscribeRecording({ noteId, recordingId }) {
+    const key = `${noteId}:${recordingId}`;
+    if (!get().retranscribingByRecording[key]) return;
+    flushRetranscribeProgressBuffers(set);
+    set((s) => {
+      const prev = s.retranscribeProgressByRecording[key];
+      if (!prev) return s;
+      return {
+        retranscribeProgressByRecording: {
+          ...s.retranscribeProgressByRecording,
+          [key]: { ...prev, cancelling: true },
+        },
+      };
+    });
+    try {
+      await moteApi.cancelRetranscribeNoteRecording({ noteId, recordingId });
+    } catch {
+      // 忽略取消指令偶发异常
     }
   },
 
   async refreshTemplates() {
     try {
       const templates = await moteApi.listMeetingTemplates();
+      templatesMutationVersion += 1;
       set({ templates });
     } catch {
       // 忽略
     }
   },
 
+  async refreshWritingStyles() {
+    try {
+      const writingStyles = await moteApi.listWritingStyles();
+      writingStylesMutationVersion += 1;
+      set({ writingStyles });
+    } catch {
+      // 忽略
+    }
+  },
+
+  async saveWritingStyle(input) {
+    const saved = await moteApi.saveWritingStyle(input);
+    writingStylesMutationVersion += 1;
+    await get().refreshWritingStyles();
+    get().showNotice(translate("toast.styleSaved", { name: saved.name }));
+    return saved;
+  },
+
+  async deleteWritingStyle(id) {
+    const remaining = await moteApi.deleteWritingStyle(id);
+    writingStylesMutationVersion += 1;
+    set({ writingStyles: remaining });
+    if (get().config?.document_writing_style === id) {
+      await get().patchConfig({ document_writing_style: "balanced" });
+    }
+    get().showNotice(translate("toast.styleDeleted"));
+  },
+
+  async resetBuiltinWritingStyle(id) {
+    const reset = await moteApi.resetBuiltinWritingStyle(id);
+    writingStylesMutationVersion += 1;
+    await get().refreshWritingStyles();
+    get().showNotice(translate("toast.styleReset", { name: reset.name }));
+    return reset;
+  },
+
+  async refreshLearnedPreferences() {
+    try {
+      const learnedPreferences = await moteApi.listLearnedPreferences();
+      set({ learnedPreferences });
+    } catch {
+      // 忽略
+    }
+  },
+
+  async confirmLearnedPreference(id) {
+    const updated = await moteApi.confirmLearnedPreference(id);
+    set({ learnedPreferences: updated });
+    const cfg = await moteApi.getConfig().catch(() => null);
+    if (cfg) {
+      set({ config: cfg });
+    }
+    get().showNotice(translate("toast.preferenceConfirmed"));
+  },
+
+  async deleteLearnedPreference(id) {
+    const updated = await moteApi.deleteLearnedPreference(id);
+    set({ learnedPreferences: updated });
+    get().showNotice(translate("toast.preferenceDeleted"));
+  },
+
+  async clearLearnedPreferences() {
+    await moteApi.clearLearnedPreferences();
+    set({ learnedPreferences: [] });
+    get().showNotice(translate("toast.preferencesCleared"));
+  },
+
   async saveMeetingTemplate(input) {
     const saved = await moteApi.saveMeetingTemplate(input);
+    templatesMutationVersion += 1;
     await get().refreshTemplates();
     get().showNotice(translate("toast.templateSaved", { name: saved.name }));
     return saved;
@@ -4208,12 +5477,14 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
 
   async deleteMeetingTemplate(id) {
     const remaining = await moteApi.deleteMeetingTemplate(id);
+    templatesMutationVersion += 1;
     set({ templates: remaining });
     get().showNotice(translate("toast.templateDeleted"));
   },
 
   async resetBuiltinTemplate(id) {
     const reset = await moteApi.resetBuiltinTemplate(id);
+    templatesMutationVersion += 1;
     await get().refreshTemplates();
     get().showNotice(translate("toast.templateReset", { name: reset.name }));
     return reset;
@@ -4231,10 +5502,12 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       .then((note) => {
         const recs = note.meta.recordings ?? [];
         set((s) => ({
-          noteRecordingsByNoteId: {
-            ...s.noteRecordingsByNoteId,
-            [noteId]: recs,
-          },
+          noteRecordingsByNoteId: upsertLruRecord(
+            s.noteRecordingsByNoteId,
+            noteId,
+            recs,
+            MAX_RECORDINGS_CACHE,
+          ),
         }));
         return recs;
       })
@@ -4277,6 +5550,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
         captureMic,
         captureSystem: captureSystem && (perm ? perm.system_audio_supported : true),
       });
+      activeRecordingMutationVersion += 1;
       set({
         activeRecording: nextState,
         liveSegments: [],
@@ -4305,28 +5579,53 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
   },
 
   async createAndStartRecording(opts) {
+    if (createAndStartRecordingInFlight) {
+      return null;
+    }
+    if (opts?.fromGlobalEntry) {
+      const stateNow = get();
+      if (stateNow.settingsOpen || stateNow.quickSearchOpen) {
+        set({
+          settingsOpen: false,
+          quickSearchOpen: false,
+          quickSearchInitialTopics: null,
+        });
+      }
+      if (stateNow.focusModalNoteId && !stateNow.focusModalDraft) {
+        get().closeFocusModal();
+      }
+    }
     const active = get().activeRecording;
     if (active) {
       get().showNotice(translate("toast.jumpedToActiveRecording"));
       await get().selectNote(active.note_id, false);
       return null;
     }
-    // 不把默认时间占位符当 user title 写入（防止 title_source 锁死为 "user" 导致停录后 AI 无法生成会议标题，并避免空卡误触 LLM）
-    const created = await get().createNewNote(opts?.initialBody ?? "", {
-      openFocus: opts?.openFocus ?? false,
-      title: null,
-      skipAutoOrganize: true,
-    });
-    await get().startRecordingForNote(created.meta.id, {
-      captureMic: true,
-      captureSystem: true,
-    });
-    return created;
+    createAndStartRecordingInFlight = true;
+    try {
+      // 不把默认时间占位符当 user title 写入（防止 title_source 锁死为 "user" 导致停录后 AI 无法生成会议标题，并避免空卡误触 LLM）
+      const created = await get().createNewNote(opts?.initialBody ?? "", {
+        openFocus: opts?.openFocus ?? false,
+        title: null,
+        skipAutoOrganize: true,
+        ...(opts?.fromGlobalEntry
+          ? { topics: null, lockTopics: false, forceAllView: true }
+          : {}),
+      });
+      await get().startRecordingForNote(created.meta.id, {
+        captureMic: true,
+        captureSystem: true,
+      });
+      return created;
+    } finally {
+      createAndStartRecordingInFlight = false;
+    }
   },
 
   async pauseRecording() {
     try {
       const next = await moteApi.pauseCardRecording();
+      activeRecordingMutationVersion += 1;
       set({ activeRecording: next });
     } catch (err) {
       get().showNotice(err instanceof Error ? err.message : String(err));
@@ -4336,6 +5635,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
   async resumeRecording() {
     try {
       const next = await moteApi.resumeCardRecording();
+      activeRecordingMutationVersion += 1;
       set({ activeRecording: next });
     } catch (err) {
       get().showNotice(err instanceof Error ? err.message : String(err));
@@ -4343,8 +5643,16 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
   },
 
   async stopRecording() {
-    const cur = get().activeRecording;
-    if (!cur) return;
+    let cur = get().activeRecording;
+    if (!cur) {
+      cur = await moteApi.getActiveRecordingState().catch(() => null);
+      if (cur) {
+        activeRecordingMutationVersion += 1;
+        set({ activeRecording: cur });
+      }
+    }
+    if (!cur || cur.status === "stopping") return;
+    activeRecordingMutationVersion += 1;
     set({ activeRecording: { ...cur, status: "stopping" } });
     try {
       markSelfMutation(1200);
@@ -4352,30 +5660,42 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       const summary = noteToSummary(res.note.meta);
       const recs = res.note.meta.recordings ?? [res.recording];
       const targetId = res.note.meta.id;
+      activeRecordingMutationVersion += 1;
       set((s) => {
         const prev = s.cardsById[targetId];
+        const keepLocalBody =
+          pendingDraftByNote.has(targetId) || s.editingCardId === targetId;
         return {
           activeRecording: null,
           recordingLevels: { mic_level: 0, system_level: 0, elapsed_secs: 0 },
           liveSegments: [],
-          noteRecordingsByNoteId: {
-            ...s.noteRecordingsByNoteId,
-            [targetId]: recs,
-          },
+          noteRecordingsByNoteId: upsertLruRecord(
+            s.noteRecordingsByNoteId,
+            targetId,
+            recs,
+            MAX_RECORDINGS_CACHE,
+          ),
           cardsById: prev
             ? {
                 ...s.cardsById,
                 [targetId]: {
                   ...prev,
                   note: summary,
-                  body: res.note.body,
+                  body: keepLocalBody ? prev.body : res.note.body,
                   last_touched_at: res.note.meta.updated_at,
                   patina_level: 0,
                 },
               }
             : s.cardsById,
           focusModalNote:
-            s.focusModalNote?.meta.id === targetId ? res.note : s.focusModalNote,
+            s.focusModalNote?.meta.id === targetId
+              ? keepLocalBody
+                ? {
+                    ...s.focusModalNote,
+                    meta: res.note.meta,
+                  }
+                : res.note
+              : s.focusModalNote,
           recentNotes: upsertRecentList(s.recentNotes, summary),
         };
       });
@@ -4397,33 +5717,198 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
         void get().triggerAiOrganize(targetId, { silent: true });
       }
     } catch (err) {
+      activeRecordingMutationVersion += 1;
       set({ activeRecording: null });
       get().showNotice(err instanceof Error ? err.message : String(err));
     }
   },
 
+  async importAudioFileForNote(noteId, opts) {
+    if (get().importingAudioByNote[noteId]) {
+      get().showNotice(translate("toast.audioImportBusy"));
+      return null;
+    }
+
+    // 在弹出系统选音窗之前立即加锁，彻底防止双击连续弹出多个系统文件对话框
+    set((s) => ({
+      importingAudioByNote: { ...s.importingAudioByNote, [noteId]: true },
+    }));
+
+    try {
+      let sourcePath = opts?.sourcePath?.trim() ?? "";
+      if (!sourcePath) {
+        const picked = await moteApi.pickAudioFile();
+        if (!picked || !picked.trim()) {
+          return null;
+        }
+        sourcePath = picked.trim();
+      }
+
+      markSelfMutation(1500);
+      const res = await moteApi.importNoteRecording({ noteId, sourcePath });
+      const summary = noteToSummary(res.note.meta);
+      const recs = res.note.meta.recordings ?? [res.recording];
+      const targetId = res.note.meta.id;
+
+      set((s) => {
+        const prev = s.cardsById[targetId];
+        const keepLocalBody =
+          pendingDraftByNote.has(targetId) || s.editingCardId === targetId;
+        const nextImporting = { ...s.importingAudioByNote };
+        delete nextImporting[noteId];
+        return {
+          importingAudioByNote: nextImporting,
+          noteRecordingsByNoteId: upsertLruRecord(
+            s.noteRecordingsByNoteId,
+            targetId,
+            recs,
+            MAX_RECORDINGS_CACHE,
+          ),
+          cardsById: prev
+            ? {
+                ...s.cardsById,
+                [targetId]: {
+                  ...prev,
+                  note: summary,
+                  body: keepLocalBody ? prev.body : res.note.body,
+                  last_touched_at: res.note.meta.updated_at,
+                  patina_level: 0,
+                },
+              }
+            : s.cardsById,
+          focusModalNote:
+            s.focusModalNote?.meta.id === targetId
+              ? keepLocalBody
+                ? {
+                    ...s.focusModalNote,
+                    meta: res.note.meta,
+                  }
+                : res.note
+              : s.focusModalNote,
+          recentNotes: upsertRecentList(s.recentNotes, summary),
+        };
+      });
+
+      audioPlayer.setSelectedRecording(targetId, res.recording.id);
+
+      // 自动检查当前 ASR 引擎是否就绪：就绪则立刻在后台执行语音识别，否则保留音频并给出温和提示
+      if (opts?.autoTranscribe !== false) {
+        let snapshot = get().asrPresetsSnapshot;
+        if (!snapshot) {
+          await get().refreshAsrPresetsSnapshot();
+          snapshot = get().asrPresetsSnapshot;
+        }
+        const cfg = get().config;
+        const activePreset: AsrPreset =
+          cfg?.asr_preset ?? snapshot?.active_preset ?? "sense-voice-small-int8";
+        let asrReady = false;
+        if (activePreset === "remote-api") {
+          asrReady = Boolean(snapshot?.remote_configured || hasRemoteAsrConfig(cfg));
+        } else if (activePreset !== "disabled") {
+          asrReady = Boolean(
+            snapshot?.presets.find((p) => p.preset === activePreset)?.downloaded,
+          );
+        }
+
+        if (asrReady) {
+          get().showNotice(
+            translate("toast.audioImportedTranscribing", {
+              name: res.source_file_name,
+            }),
+          );
+          void get().retranscribeRecording({
+            noteId: targetId,
+            recordingId: res.recording.id,
+            presetOverride: activePreset,
+          });
+        } else {
+          get().showNotice(
+            translate("toast.audioImportedNeedAsr", {
+              name: res.source_file_name,
+            }),
+          );
+        }
+      } else {
+        get().showNotice(
+          translate("toast.audioImportedOnly", { name: res.source_file_name }),
+        );
+      }
+
+      return res;
+    } catch (err) {
+      get().showNotice(err instanceof Error ? err.message : String(err));
+      return null;
+    } finally {
+      set((s) => {
+        if (!(noteId in s.importingAudioByNote)) return s;
+        const nextImporting = { ...s.importingAudioByNote };
+        delete nextImporting[noteId];
+        return { importingAudioByNote: nextImporting };
+      });
+    }
+  },
+
+  async createAndImportAudioFile(opts) {
+    let sourcePath: string | null = null;
+    try {
+      sourcePath = await moteApi.pickAudioFile();
+    } catch (err) {
+      get().showNotice(err instanceof Error ? err.message : String(err));
+      return null;
+    }
+    if (!sourcePath || !sourcePath.trim()) {
+      return null;
+    }
+
+    const created = await get().createNewNote(opts?.initialBody ?? "", {
+      openFocus: opts?.openFocus ?? true,
+      title: null,
+      skipAutoOrganize: true,
+    });
+    await get().importAudioFileForNote(created.meta.id, {
+      sourcePath: sourcePath.trim(),
+    });
+    return created;
+  },
+
   async deleteRecording(noteId, recordingId) {
     try {
       markSelfMutation(900);
+      cancelAndClearRetranscribeForNotes(get, set, [noteId], recordingId);
       const updated = await moteApi.deleteNoteRecording({ noteId, recordingId });
       audioPlayer.stopIfMatching(noteId, recordingId);
       const summary = noteToSummary(updated.meta);
       const recs = updated.meta.recordings ?? [];
       set((s) => {
         const prev = s.cardsById[noteId];
+        const keepLocalBody =
+          pendingDraftByNote.has(noteId) || s.editingCardId === noteId;
         return {
-          noteRecordingsByNoteId: {
-            ...s.noteRecordingsByNoteId,
-            [noteId]: recs,
-          },
+          noteRecordingsByNoteId: upsertLruRecord(
+            s.noteRecordingsByNoteId,
+            noteId,
+            recs,
+            MAX_RECORDINGS_CACHE,
+          ),
           cardsById: prev
             ? {
                 ...s.cardsById,
-                [noteId]: { ...prev, note: summary, body: updated.body },
+                [noteId]: {
+                  ...prev,
+                  note: summary,
+                  body: keepLocalBody ? prev.body : updated.body,
+                },
               }
             : s.cardsById,
           focusModalNote:
-            s.focusModalNote?.meta.id === noteId ? updated : s.focusModalNote,
+            s.focusModalNote?.meta.id === noteId
+              ? keepLocalBody
+                ? {
+                    ...s.focusModalNote,
+                    meta: updated.meta,
+                  }
+                : updated
+              : s.focusModalNote,
           recentNotes: upsertRecentList(s.recentNotes, summary),
         };
       });
@@ -4433,7 +5918,14 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     }
   },
 
-  async generateSummary({ noteId, recordingId, templateId, applyMode }) {
+  async generateSummary({
+    noteId,
+    recordingId,
+    templateId,
+    applyMode,
+    writingStyle,
+    includeUserNotes,
+  }) {
     if (get().generatingSummary) {
       get().showNotice(translate("toast.summaryBusy"));
       return null;
@@ -4447,44 +5939,84 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       },
     });
     try {
+      // 发起生成前先刷盘当前活跃编辑器的未落盘手记，确保大模型读取到最新内容
+      await get().flushActiveEditorForNote(noteId);
+
       markSelfMutation(1500);
       const updated = await moteApi.generateMeetingSummary({
         noteId,
         recordingId,
         templateId,
         applyMode: applyMode ?? "replace-summary-block",
+        writingStyle: writingStyle ?? null,
+        includeUserNotes: includeUserNotes ?? true,
       });
-      const summary = noteToSummary(updated.meta);
-      const recs = updated.meta.recordings ?? [];
+
+      // 若生成期间用户继续编辑并产生未落盘草稿，合并新生成的 AI 文档与用户最新手记，绝不丢稿
+      const pendingDraft = pendingDraftByNote.get(noteId);
+      let finalNote = updated;
+      let shouldPersistMerged = false;
+      let mergedTitle: string | null | undefined;
+      if (pendingDraft) {
+        pendingDraftByNote.delete(noteId);
+        const updatedSections = parseNoteSections(updated.body);
+        const pendingSections = parseNoteSections(pendingDraft.body);
+        const mergedGenerated = updatedSections.hasGenerated
+          ? updatedSections.generatedDoc
+          : updated.body;
+        const mergedBody = composeNoteBody(
+          pendingSections.handNotes,
+          mergedGenerated,
+        );
+        finalNote = {
+          ...updated,
+          body: mergedBody,
+        };
+        mergedTitle = pendingDraft.title;
+        shouldPersistMerged = true;
+      }
+
+      const summary = noteToSummary(finalNote.meta);
+      const recs = finalNote.meta.recordings ?? [];
+      const nextNonce = ++focusBodySyncSeq;
       set((s) => {
         const prev = s.cardsById[noteId];
         return {
           generatingSummary: null,
-          noteRecordingsByNoteId: {
-            ...s.noteRecordingsByNoteId,
-            [noteId]: recs,
-          },
+          noteRecordingsByNoteId: upsertLruRecord(
+            s.noteRecordingsByNoteId,
+            noteId,
+            recs,
+            MAX_RECORDINGS_CACHE,
+          ),
           cardsById: prev
             ? {
                 ...s.cardsById,
                 [noteId]: {
                   ...prev,
                   note: summary,
-                  body: updated.body,
-                  last_touched_at: updated.meta.updated_at,
+                  body: finalNote.body,
+                  last_touched_at: finalNote.meta.updated_at,
                   patina_level: 0,
                 },
               }
             : s.cardsById,
           focusModalNote:
-            s.focusModalNote?.meta.id === noteId ? updated : s.focusModalNote,
-          focusBodySyncNonce:
-            s.focusModalNote?.meta.id === noteId
-              ? s.focusBodySyncNonce + 1
-              : s.focusBodySyncNonce,
+            s.focusModalNote?.meta.id === noteId ? finalNote : s.focusModalNote,
+          focusBodySyncEvent: {
+            noteId,
+            nonce: nextNonce,
+            source: "summary",
+          },
           recentNotes: upsertRecentList(s.recentNotes, summary),
         };
       });
+
+      if (shouldPersistMerged) {
+        // 携带最新 updated.meta.version 落盘合并后的 AI 文档与手记
+        void get().saveCardContent(noteId, finalNote.body, mergedTitle);
+      }
+
       const tplName =
         get().templates.find((t) => t.id === templateId)?.name ??
         translate("voice.meetingSummaryFallback");
@@ -4496,7 +6028,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       if (autoOrg && hasLlmNow) {
         void get().triggerAiOrganize(noteId, { silent: true });
       }
-      return updated;
+      return finalNote;
     } catch (err) {
       set({ generatingSummary: null });
       const msg =
